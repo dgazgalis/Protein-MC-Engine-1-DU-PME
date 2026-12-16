@@ -1,8 +1,27 @@
-# `dupme-gcmc` — Production Biomolecular DU-PME GCMC & SACP Engine
+# `dupme-gcmc` — Biomolecular DU-PME GCMC & SACP Engine
 
-Standalone, installable C++17 + Python Grand Canonical Monte Carlo (GCMC) and Simulated Annealing of Chemical Potential (SACP) engine built directly on top of [**MC-Engine-1-DU-PME**](https://github.com/dgazgalis/MC-Engine-1-DU-PME)'s exact Deferred-Update Smooth Particle-Mesh Ewald (**DU-PME**) core, extended for **protein + cofactor (e.g., ATP, Mg²⁺) + fragment (+ optional water)** binding-site mapping with exact **OpenMM Reference-platform parity**.
+[![CI](https://github.com/dgazgalis/dupme-gcmc/actions/workflows/ci.yml/badge.svg)](https://github.com/dgazgalis/dupme-gcmc/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Zero external C++ build dependencies beyond vendored header-only [pocketfft](third_party/pocketfft/LICENSE.md). Strict IEEE-754 floating-point semantics (`/fp:precise` on MSVC, `-fno-fast-math` on GCC/Clang).
+Standalone, pip- and CMake-installable C++17 + Python **Grand Canonical Monte Carlo (GCMC)** and **Simulated Annealing of Chemical Potential (SACP)** engine for **protein + cofactor (e.g., ATP, Mg²⁺) + small-molecule fragment (+ optional water)** binding-site mapping with exact **OpenMM Reference-platform SPME parity**.
+
+Built directly on the exact Deferred-Update Smooth Particle-Mesh Ewald (**DU-PME**) core of [**MC-Engine-1-DU-PME**](https://github.com/dgazgalis/MC-Engine-1-DU-PME), extending it from single-species rigid water benchmarks into a production biomolecular engine while preserving strict IEEE-754 floating-point semantics (`/fp:precise` on MSVC, `-fno-fast-math` on GCC/Clang) and **zero external C++ dependencies** beyond vendored header-only [pocketfft](third_party/pocketfft/LICENSE.md).
+
+---
+
+## Relationship to `MC-Engine-1-DU-PME`
+
+`dupme-gcmc` keeps [**MC-Engine-1-DU-PME**](https://github.com/dgazgalis/MC-Engine-1-DU-PME)'s exact incremental SPME reciprocal-space algorithm ($\Delta E_{\text{rec}} = \Delta Q \cdot \phi + \tfrac{1}{2}\Delta Q \cdot G \cdot \Delta Q + \Delta Q \cdot G \cdot \Delta Q_{\text{pending}}$) and all five reciprocal comparators (`update`, `full`, `pgp_full`, `static`, `sf`) unchanged, and layers biomolecular GCMC/SACP support cleanly on top:
+
+| Capability | `MC-Engine-1-DU-PME` | `dupme-gcmc` (this repository) |
+|---|---|---|
+| Core reciprocal electrostatics | Exact DU-PME + `full`/`pgp_full`/`static`/`sf` | Same exact DU-PME core (bit-identical to `full`) |
+| Mobile species | Single neutral rigid species (e.g., TIP3P) | Arbitrary multi-species (`[species NAME]` blocks) + TE1 single-species compatibility |
+| Net-charged hosts & species | Neutral mobile species only | Non-neutral hosts (Protein + ATP⁴⁻ + Mg²⁺) & charged fragments/ions with exact OpenMM $U_{\text{bg}}$ |
+| Polyatomic fragment topology | All intramolecular pairs excluded | Explicit OpenMM 1-2/1-3 exclusions, 1-4 scaled Coulomb/LJ, 1-5+ pairs, COM pivot, & auto $U_{\text{gas}}$ |
+| Protocols | Fixed-$B$ GCMC (`run`), `energy`, `bench`, `selftest` | Adds native `sacp` (load phase, down/up sweeps, hysteresis) & `titration` ($B$-replica exchange + Langmuir fit) |
+| Biomolecular I/O & tooling | Plain text `.pos` / `.template` | Adds live-flushed multi-frame PDB, OpenDX `.dx` grids, `dupme-prep`, `dupme-oracle`, `dupme-analyze` |
+| Packaging | Standalone CMake binary | Installable via `pip install .` (`dupme-gcmc`, `dupme-prep`, `dupme-analyze`, `dupme-oracle`) & `cmake --install` |
 
 ---
 
@@ -10,20 +29,20 @@ Zero external C++ build dependencies beyond vendored header-only [pocketfft](thi
 
 Requires a C++17 compiler (GCC, Clang, or MSVC) and CMake >= 3.16.
 
-### Option 1: Install as a Python Package + CLI Tools (Recommended)
+### Option 1: Install via `pip` (Recommended)
 
-Compiles the C++17 `dupme_gcmc` binary via CMake, bundles it into the `dupme_gcmc` Python package, and installs `dupme-gcmc`, `dupme-prep`, `dupme-analyze`, and `dupme-oracle` onto your `PATH`:
+Compiles the C++17 `dupme_gcmc` binary, bundles it and the standard templates into the `dupme_gcmc` Python package, and installs the `dupme-gcmc`, `dupme-prep`, `dupme-analyze`, and `dupme-oracle` CLI commands:
 
 ```bash
 git clone https://github.com/dgazgalis/dupme-gcmc.git
 cd dupme-gcmc
 pip install .
 
-# Verify the compiled C++17 engine & bundled templates:
+# Verify the compiled C++17 engine (23 algebraic, charged-bg, 1-4/1-5+, DU-PME vs Full, and Poisson checks):
 dupme-gcmc selftest
 ```
 
-*(Install optional OpenMM + RDKit preparation dependencies via `conda install -c conda-forge openmm rdkit` or `pip install -e ".[prep]"`.)*
+For system preparation (`dupme-prep`) and OpenMM energy cross-checking (`dupme-oracle`), install OpenMM and RDKit (e.g., `conda install -c conda-forge openmm rdkit` or `pip install ".[prep]"`).
 
 ### Option 2: Standalone CMake Build & Install
 
@@ -34,33 +53,22 @@ ctest --test-dir build -C Release --output-on-failure
 cmake --install build --prefix /usr/local
 ```
 
-Or use the direct build helpers: `cmd /c build_msvc.bat` (Windows MSVC) or `bash build_gcc.sh` (Linux/macOS/WSL with `-O3 -march=native`).
+Direct compiler scripts are also included:
+- **Linux / macOS / WSL (GCC/Clang with `-O3 -march=native`):** `bash build_gcc.sh`
+- **Windows (MSVC 2022, auto-detected via `vswhere`):** `cmd /c build_msvc.bat`
 
----
-
-## Key Capabilities
-
-1. **Multi-Species GCMC & NVT (`[species NAME]` blocks):**
-   - Run dry fragment SACP, hydrated co-solvent (Fragment + Water) SACP, or arbitrary combinations of rigid neutral/charged species (fragments, waters, Mg²⁺, ATP⁴⁻, counterions), while remaining 100% backward-compatible with TE1 single-species configs.
-   - Per-species Adams $B$ or reservoir $B_{\text{ref}}$ ($B = B_{\text{ref}} + \ln(V_{\text{region}} / V_{\text{ref}})$, $V_{\text{ref}} = 1.6605390666\;\text{nm}^3$), walled `box` or `sphere` regions, `max_molecules` cap, move weights `(ins, del, trans, rot)`, COM or site-0 rotation pivot, and per-species cell lists.
-2. **Exact OpenMM Charged-System & Polyatomic Electrostatics:**
-   - Supports **non-neutral hosts** (e.g., Protein + ATP⁴⁻ + Mg²⁺) and **non-neutral mobile species** (protonated amines/fragments, Mg²⁺, ATP⁴⁻).
-   - Includes exact OpenMM Ewald uniform neutralizing background $U_{\text{bg}} = -\frac{k_e \pi}{2 \alpha^2 V} Q_{\text{tot}}^2$ and exact incremental $\Delta U_{\text{bg}}$ on charged insertions/deletions.
-   - Supports OpenMM **intramolecular 1-2/1-3 exclusions, 1-4 scaled Coulomb/LJ exceptions, and 1-5+ nonbonded pairs** (`intra_mode = exceptions`) alongside TE1's rigid `all_excluded` mode, with automatic ideal-gas reference subtraction (`gas_reference = auto`) so $B_{\text{ref}} = 0$ corresponds strictly to 1 M ideal gas.
-3. **Native Production SACP & Equilibrium $B$-Titration Subcommands:**
-   - `dupme-gcmc sacp <cfg>`: Traditional SACP with optional opening load phase (`sacp_load_steps`), `down` / `up` / `both` sweeps (with hysteresis $z$-scores), multiple replicates, block-averaged $\langle N \rangle$ and $\text{SE}(\langle N \rangle)$, energy-drift audits, live-flushed multi-frame PDB trajectories (`pdb_file`, `pdb_every`, `pdb_all_steps`), CSV window tables (`windows_csv`), and 3D OpenDX occupancy grids (`grid_dx`, in Ångströms).
-   - `dupme-gcmc titration <cfg>`: Equilibrium $B$-titration across a ladder of windows with optional $O(1)$ nearest-neighbor **Replica Exchange in $B$** (`rex_every`) and built-in one-site Langmuir $B_{1/2}$ / $\Delta G(\text{gas}\to\text{site}) = R T B_{1/2}$ fitting.
-4. **Turnkey System Preparation, OpenMM Oracle & Site Analyzer:**
-   - `dupme-prep`: Converts any PDB containing **Protein + ATP + Mg²⁺** (+ Fragment via OpenMM XML, `.template`, SDF, MOL2, PDB, or SMILES) — or a pre-built OpenMM `System.xml` — into ready-to-run `dupme_gcmc` configs and verifies exact energy parity against OpenMM Reference (`--verify-openmm`).
-   - `dupme-analyze`: Clusters recurring fragment poses from `sacp_traj.pdb` into ranked binding sites, fits per-site $B_{\text{ref},1/2}$ and $\Delta G$, computes true atom-to-atom Protein/ATP/Mg²⁺ contacts, and writes `sites.json`, `sites.pdb`, and `visualize_sacp.pml`.
-   - `dupme-oracle`: Standalone OpenMM Reference-platform energy comparator for arbitrary multi-species + charged hosts.
+> **Performance note on Windows (MSVC):** `pocketfft` disables SIMD vectorization under MSVC (~1.7–2× slower FFTs than GCC/Clang `-O3 -march=native`). Use `build_gcc.sh` on Linux/WSL for production timing runs.
 
 ---
 
 ## Quickstart: Protein + ATP + Mg²⁺ + Fragment SACP
 
+### 1. Prepare the Complex (with OpenMM Parity Verification)
+
+`dupme-prep` ingests a PDB containing a protein plus cofactors (`ATP`/`ADP`, `Mg²⁺`) and a fragment (from a `.template`, OpenMM XML, SDF/MOL2/PDB, or SMILES), computes an OpenMM-matched orthorhombic box and 5-smooth PME mesh, writes `host.sites`, `host.pdb`, `sacp.cfg`, and `titration.cfg`, and verifies energy parity against OpenMM's Reference platform:
+
 ```bash
-# 1. Prepare complex (with built-in OpenMM Reference parity verification)
+# Example A: Bundled MEK1-hinge + ATP + Mg2+ fixture with 2-aminopyrimidine (2AP)
 dupme-prep \
   --pdb fixtures/mek1_hinge_atp_mg.pdb \
   --fragment-template fixtures/2ap.template --fragment-name 2AP \
@@ -72,59 +80,185 @@ dupme-prep \
   --direction both --replicates 2 \
   --verify-openmm
 
-# 2. Run traditional SACP (or swap `sacp` -> `titration` for B-REX titration)
+# Example B: Custom Amber Meagher ATP XML + OpenFF/GAFF fragment XML
+dupme-prep \
+  --pdb protein_atp_mg.pdb --atp-xml ATP.xml \
+  --fragment frag.pdb --fragment-xml frag.xml --fragment-name FRG \
+  --outdir runs/custom_frag --verify-openmm
+
+# Example C: Fragment directly from SMILES or SDF/MOL2 (RDKit MMFF94/MOL2 charges + GAFF-2.11 LJ)
+dupme-prep \
+  --pdb protein_atp_mg.pdb --smiles "C[NH3+]" --fragment-name MAM \
+  --outdir runs/mam --verify-openmm
+
+# Example D: Hydrated co-solvent SACP (Fragment + TIP3P water)
+dupme-prep \
+  --pdb protein_atp_mg.pdb --fragment-template fixtures/2ap.template --fragment-name 2AP \
+  --with-water --water-b-ref -9.95 \
+  --outdir runs/hydrated --verify-openmm
+
+# Example E: Direct import from pre-built OpenMM System XML + PDB
+dupme-prep \
+  --openmm-system host_system.xml --pdb host.pdb \
+  --fragment frag.pdb --fragment-system frag_system.xml \
+  --outdir runs/from_openmm --verify-openmm
+```
+
+### 2. Run Traditional SACP or Equilibrium $B$-Titration
+
+```bash
+# Traditional SACP sweep (optional load phase + down/up sweeps + PDB trajectory + OpenDX grid)
 dupme-gcmc sacp runs/mek1_2ap/sacp.cfg
 
-# 3. Cluster sites, fit B_half / dG, and generate PyMOL visualization
+# Equilibrium B-titration with O(1) nearest-neighbor Replica Exchange in B
+dupme-gcmc titration runs/mek1_2ap/titration.cfg
+```
+
+### 3. Cluster Binding Sites, Fit $B_{1/2}$ / $\Delta G$, and Visualize in PyMOL
+
+```bash
 dupme-analyze runs/mek1_2ap --hydration-dg -20.5 --hydration-source "literature"
 pymol runs/mek1_2ap/visualize_sacp.pml
 ```
 
-### Other Preparation Modes
+`dupme-analyze` clusters recurring fragment poses across windows, fits per-site Langmuir $B_{\text{ref},1/2}$ and $\Delta G(\text{gas}\to\text{site})$, lists true atom-to-atom contacts to Protein / ATP / Mg²⁺ residues, and emits `sites.json`, `sites.pdb` (colored by affinity in the B-factor column), and `visualize_sacp.pml`.
 
-```bash
-# Fragment PDB + OpenMM ForceField XML (e.g. OpenFF Sage / GAFF2) + custom Amber Meagher ATP XML:
-dupme-prep --pdb complex.pdb --atp-xml ATP.xml --fragment frag.pdb --fragment-xml frag.xml --outdir runs/custom --verify-openmm
+---
 
-# Fragment from SMILES or SDF/MOL2 (RDKit MMFF94/MOL2 charges + GAFF-2.11 LJ):
-dupme-prep --pdb complex.pdb --smiles "C[NH3+]" --fragment-name MAM --outdir runs/mam --verify-openmm
+## Energy Conventions & OpenMM Parity
 
-# Hydrated co-solvent SACP (Fragment + TIP3P Water):
-dupme-prep --pdb complex.pdb --fragment-template fixtures/2ap.template --with-water --water-b-ref -9.95 --outdir runs/hydrated --verify-openmm
+All energies use OpenMM units (`nm`, `kJ/mol`, `K`, elementary charge `e`, `kCoulomb = 138.93545764438198 kJ mol^-1 nm e^-2`, Lorentz–Berthelot LJ combining rules, plain direct-space cutoff, no switching function, no dispersion correction, cardinal B-splines of order 5 by default):
 
-# Direct import from pre-built OpenMM System XML + PDB:
-dupme-prep --openmm-system host_system.xml --pdb host.pdb --fragment frag.pdb --fragment-system frag_system.xml --outdir runs/openmm --verify-openmm
+$$U_{\text{total}} = U_{\text{LJ}} + U_{\text{real}} + U_{\text{excl}} + U_{14} + U_{\text{intra,nb}} + U_{\text{self}} + U_{\text{host,self}} + U_{\text{bg}} + U_{\text{rec}},$$
+
+where the uniform neutralizing background for non-neutral hosts or charged mobile species is
+
+$$U_{\text{bg}} = -\frac{k_e \pi}{2 \alpha^2 V} Q_{\text{tot}}^2, \qquad Q_{\text{tot}} = Q_{\text{host}} + \sum_m z_{s(m)}.$$
+
+Chemical potentials follow Adams's grand-canonical convention on either the direct Adams $B$ axis or the 1 M standard-state reservoir axis $B_{\text{ref}}$ ($V_{\text{ref}} = 1.6605390666\;\text{nm}^3$):
+
+$$B = B_{\text{ref}} + \ln\!\left(\frac{V_{\text{region}}}{V_{\text{ref}}}\right), \qquad \Delta G(\text{gas}\to\text{site}) = R T\, B_{\text{ref},1/2}.$$
+
+With `gas_reference = auto` (default), each rigid species' bare vacuum intramolecular energy $U_{\text{gas}}$ (1-4 + 1-5+ pairs) is automatically subtracted on insertion and added on deletion, so $B_{\text{ref}} = 0$ corresponds strictly to a 1 M ideal gas while `dupme-gcmc energy` reports the exact unshifted OpenMM `NonbondedForce` potential energy (`U_openmm_direct` and `U_openmm_recip`).
+
+---
+
+## Configuration Example
+
+Configs use plain `key = value` lines (`#` comments) with `[species NAME]` blocks (single-species `MC-Engine-1-DU-PME` configs remain 100% supported without `[species]` headers):
+
+```ini
+box = 7.78 7.56 6.54
+temperature = 300.0
+cutoff = 1.0
+alpha = 2.628260884878466
+mesh = 75 72 64
+order = 5
+
+recip_mode = update             # update (DU-PME) | full | pgp_full | static | sf
+refresh_every = 32
+pending_age_limit = 128
+pending_capacity = 16384
+
+host_file = host.sites          # fixed protein + ATP + Mg2+ sites
+host_pdb = host.pdb
+seed = 20261216
+
+# SACP schedule
+sacp_species = FRG
+sacp_b_axis = ref               # ref (B_ref on 1 M axis) | adams (direct Adams B)
+sacp_load_steps = 5000000       # optional opening load phase at sacp_b_start
+sacp_b_start = 0.0
+sacp_b_end = -50.0
+sacp_b_step = 2.0
+sacp_direction = down           # down | up | both (computes hysteresis z-scores)
+sacp_replicates = 1
+sacp_steps_per_window = 1000000
+sacp_equil_per_window = 250000
+sacp_blocks = 8
+
+# Live-flushed outputs
+summary_file = sacp_summary.json
+windows_csv = sacp_windows.csv
+pdb_file = sacp_traj.pdb
+pdb_every = 250000
+pdb_all_steps = 1               # 1 = print active fragments across load + all windows
+pdb_include_host = 0            # 0 = active mobile species only (overlay with host.pdb)
+grid_dx = frg_occupancy.dx      # OpenDX 3D occupancy grid (Angstroms)
+grid_spacing = 0.05
+
+[species FRG]
+template_file = frg.template
+positions_file = empty.pos
+region = sphere 3.61 3.16 3.45 1.20
+B_ref = 0.0
+move_weights = 1 1 2 2          # insertion, deletion, translation, rotation
+max_translation = 0.05          # nm
+max_rotation_deg = 25.0         # degrees
+max_molecules = 20              # saturation cap (0 = unlimited)
+pivot = com                     # com (recommended for polyatomics) | site0
+gas_reference = auto
 ```
 
 ---
 
-## Python API
+## CLI & Python API
+
+```text
+dupme-gcmc selftest                     # 23 built-in C++ algebraic, DU-PME vs Full, charged-bg, & Poisson checks
+dupme-gcmc energy    <config.cfg>       # OpenMM-matched energy breakdown (JSON)
+dupme-gcmc run       <config.cfg>       # Fixed-B multi-species GCMC/NVT run
+dupme-gcmc sacp      <config.cfg>       # Traditional SACP sweep (optional load phase, down/up/both, PDB + DX)
+dupme-gcmc titration <config.cfg>       # Equilibrium B-titration (optional B-REX via rex_every + Langmuir fit)
+dupme-gcmc bench     <config.cfg>       # Per-trial DU-PME vs RecipFull timing breakdown
+
+dupme-prep    ...                       # Protein + ATP + Mg2+ + Fragment prep + OpenMM parity check
+dupme-analyze <run_dir>                 # Site clustering, Langmuir B_half/dG fit, contacts, & PyMOL script
+dupme-oracle  <config.cfg> --compare    # Standalone OpenMM Reference energy cross-check
+```
+
+You can also invoke the engine via `python -m dupme_gcmc <subcmd>` or import it in Python:
 
 ```python
 import dupme_gcmc
 
-print("Engine binary:", dupme_gcmc.find_exe())
-print("Bundled TIP3P:", dupme_gcmc.fixture_path("tip3p.template"))
+print("Binary:", dupme_gcmc.find_exe())
+print("TIP3P template:", dupme_gcmc.fixture_path("tip3p.template"))
 proc, report = dupme_gcmc.run_engine("selftest")
 assert report["pass"]
 ```
 
----
-
-## Verification & CLI Reference
+## Verification Suite
 
 ```bash
-dupme-gcmc selftest                     # 23 built-in C++ algebraic, DU-PME vs Full, charged-bg, & Poisson checks
-dupme-gcmc energy    <config.cfg>       # OpenMM-matched energy breakdown
-dupme-gcmc run       <config.cfg>       # Single fixed-B multi-species GCMC/NVT run
-dupme-gcmc sacp      <config.cfg>       # Traditional SACP sweep (optional load phase, down/up/both, PDB + OpenDX)
-dupme-gcmc titration <config.cfg>       # Equilibrium B-titration (optional B-REX & Langmuir fit)
-dupme-gcmc bench     <config.cfg>       # Per-trial DU-PME vs RecipFull timing breakdown
+# Built-in C++ self-test (no Python/OpenMM required):
+dupme-gcmc selftest
 
-dupme-oracle <config.cfg> --compare     # Independent OpenMM Reference parity cross-check
-python python/test_dupme_gcmc.py        # Full 13-test Python + OpenMM acceptance suite
+# Full 13-test Python + OpenMM Reference acceptance suite (TIP3P, 4-species charged ATP/Mg2+/2AP/HOH,
+# MEK1+ATP+Mg2+ under AMBER14 & CHARMM36, charged SMILES, bit-identical hydrated DU-PME vs Full hash,
+# end-to-end SACP + site clustering, and B-REX titration):
+python python/test_dupme_gcmc.py
 ```
 
-## License
+---
 
-MIT License (see [LICENSE](LICENSE)). Vendored `pocketfft_hdronly.h` is BSD-3-Clause ([third_party/pocketfft/LICENSE.md](third_party/pocketfft/LICENSE.md)).
+## Repository Layout
+
+```text
+CMakeLists.txt             CMake build, install targets, and CTest registration
+pyproject.toml / setup.py  PEP 517 Python package build (compiles & bundles C++17 binary)
+build_msvc.bat / .sh       Direct MSVC (Windows) and GCC/Clang (Linux/macOS/WSL) build scripts
+src/                       C++17 DU-PME multi-species GCMC / SACP / titration engine
+dupme_gcmc/                Installable Python package (CLIs, prep, OpenMM oracle, analyzer, bundled templates)
+fixtures/                  Verified TIP3P, Mg2+, CHARMM36 ATP4-, 2AP, ideal-gas, & MEK1+ATP+Mg2+ fixtures
+examples/                  Backward-compatible example config
+python/                    Compatibility script shims and full acceptance test suite
+third_party/pocketfft/     Vendored header-only pocketfft (BSD-3-Clause)
+.github/workflows/ci.yml   Cross-platform CI (Linux, macOS, Windows: CMake + CTest + pip install)
+```
+
+## License & Third-Party Notices
+
+- **`dupme-gcmc`** is released under the [MIT License](LICENSE).
+- Built on the exact DU-PME core of [**MC-Engine-1-DU-PME**](https://github.com/dgazgalis/MC-Engine-1-DU-PME) (MIT License).
+- `third_party/pocketfft/pocketfft_hdronly.h` is Copyright (C) 2010–2018 Max-Planck-Society and distributed under the [BSD-3-Clause License](third_party/pocketfft/LICENSE.md).
