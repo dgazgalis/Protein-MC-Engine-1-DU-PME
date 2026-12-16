@@ -1,9 +1,9 @@
-# `dupme-gcmc` — Biomolecular DU-PME GCMC & SACP Engine
+# MC Engine 1 — Biomolecular GCMC & SACP with DU-PME
 
 [![CI](https://github.com/dgazgalis/dupme-gcmc/actions/workflows/ci.yml/badge.svg)](https://github.com/dgazgalis/dupme-gcmc/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Standalone, pip- and CMake-installable C++17 + Python **Grand Canonical Monte Carlo (GCMC)** and **Simulated Annealing of Chemical Potential (SACP)** engine for **protein + cofactor (e.g., ATP, Mg²⁺) + small-molecule fragment (+ optional water)** binding-site mapping with exact **OpenMM Reference-platform SPME parity**.
+Standalone, pip- and CMake-installable C++17 + Python **Grand Canonical Monte Carlo (GCMC)** and **Simulated Annealing of Chemical Potential (SACP)** engine (`dupme-gcmc`) for **protein + cofactor (e.g., ATP, Mg²⁺) + small-molecule fragment (+ optional water)** binding-site mapping with exact **OpenMM Reference-platform SPME parity**.
 
 Built directly on the exact Deferred-Update Smooth Particle-Mesh Ewald (**DU-PME**) core of [**MC-Engine-1-DU-PME**](https://github.com/dgazgalis/MC-Engine-1-DU-PME), extending it from single-species rigid water benchmarks into a production biomolecular engine while preserving strict IEEE-754 floating-point semantics (`/fp:precise` on MSVC, `-fno-fast-math` on GCC/Clang) and **zero external C++ dependencies** beyond vendored header-only [pocketfft](third_party/pocketfft/LICENSE.md).
 
