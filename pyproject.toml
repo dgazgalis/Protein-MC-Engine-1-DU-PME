@@ -30,6 +30,9 @@ prep = [
   "rdkit>=2023.9",
 ]
 
+[project.urls]
+Upstream = "https://github.com/dgazgalis/MC-Engine-1-DU-PME"
+
 [project.scripts]
 dupme-gcmc = "dupme_gcmc.cli:main"
 dupme-prep = "dupme_gcmc.prep_system:main"

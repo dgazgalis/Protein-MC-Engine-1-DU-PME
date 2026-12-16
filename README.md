@@ -1,6 +1,6 @@
-# `dupme-gcmc` — Production Multi-Species DU-PME GCMC & SACP Engine
+# `dupme-gcmc` — Production Biomolecular DU-PME GCMC & SACP Engine
 
-Standalone, installable C++17 + Python Grand Canonical Monte Carlo (GCMC) and Simulated Annealing of Chemical Potential (SACP) engine built directly on top of **TE1 (`ewald_gcmc`)**'s exact Deferred-Update Smooth Particle-Mesh Ewald (**DU-PME**) core, extended for biomolecular **Protein + ATP + Mg²⁺ + Fragment (+ optional Water)** campaigns with exact **OpenMM Reference-platform parity**.
+Standalone, installable C++17 + Python Grand Canonical Monte Carlo (GCMC) and Simulated Annealing of Chemical Potential (SACP) engine built directly on top of [**MC-Engine-1-DU-PME**](https://github.com/dgazgalis/MC-Engine-1-DU-PME)'s exact Deferred-Update Smooth Particle-Mesh Ewald (**DU-PME**) core, extended for **protein + cofactor (e.g., ATP, Mg²⁺) + fragment (+ optional water)** binding-site mapping with exact **OpenMM Reference-platform parity**.
 
 Zero external C++ build dependencies beyond vendored header-only [pocketfft](third_party/pocketfft/LICENSE.md). Strict IEEE-754 floating-point semantics (`/fp:precise` on MSVC, `-fno-fast-math` on GCC/Clang).
 
