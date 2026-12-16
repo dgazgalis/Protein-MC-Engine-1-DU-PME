@@ -202,6 +202,24 @@ gas_reference = auto
 
 ---
 
+## File Formats & Practical Run Notes
+
+- **`template_file` (`.template`):** Optional header lines `name <RES3>` and `intra_mode all_excluded | exceptions`, followed by one site per line:
+  `x y z q sigma epsilon [atom_name] [element]` (local coords in `nm`, `e`, `nm`, `kJ/mol`).
+  When `intra_mode = exceptions`, add OpenMM-equivalent exception lines `excl i j chargeProd sigma epsilon` (0-based site indices; `chargeProd = 0, eps = 0` for 1-2/1-3 pairs, Amber-scaled values for 1-4 pairs; unlisted pairs are treated as 1-5+ nonbonded).
+- **`host_file` (`host.sites`):** One fixed atom per line:
+  `x y z q sigma epsilon [atom_name] [res_name] [res_id] [chain] [element]`.
+- **`positions_file` (`.pos`):** Initial mobile-molecule coordinates (`x y z` in `nm`, `n_sites` consecutive lines per molecule; empty file starts from `N = 0`).
+- **Choosing $B_{\text{ref}}$ ranges in dry SACP:**
+  - **Neutral fragments** (e.g., imidazole, 2-aminopyrimidine, neutral amines): typically span `sacp_b_start = 0` to `sacp_b_end = -40` (or `-50`).
+  - **Charged fragments** (e.g., `+1 e` alkylammonium probes in an anionic ATP/Glu/Asp pocket): gas-phase electrostatics are stronger, so unbinding transitions often sit near `B_ref = -90` to `-140` (use `sacp_b_end = -160` to see full emptying).
+- **Performance tips (100% bit-identical):**
+  - On large protein meshes (`64³–96³`), raise `refresh_every = 32` and `pending_age_limit = 128` to cut FFT refresh overhead without altering any Metropolis decision.
+  - Each `dupme-gcmc` process uses 1 CPU core — launch WT, mutants, fragments, or replicates concurrently across CPU cores for linear throughput scaling.
+  - Live progress is flushed to `stderr` after each window (and every 250k steps during `sacp_load_steps`); `sacp_traj.pdb` and `sacp_windows.csv` flush incrementally so you can inspect trajectories in PyMOL mid-run.
+
+---
+
 ## CLI & Python API
 
 ```text
