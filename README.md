@@ -3,17 +3,17 @@
 [![CI](https://github.com/dgazgalis/Protein-MC-Engine-1-DU-PME/actions/workflows/ci.yml/badge.svg)](https://github.com/dgazgalis/Protein-MC-Engine-1-DU-PME/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-C++17 Grand Canonical Monte Carlo (GCMC) and Simulated Annealing of Chemical Potential (SACP) engine (`dupme-gcmc`) for running small-molecule fragments (and optionally water) on fixed protein + cofactor hosts such as ATP and Mg²⁺.
+`dupme-gcmc` runs Grand Canonical Monte Carlo (GCMC) and Simulated Annealing of Chemical Potential (SACP) for small-molecule fragments and water on fixed proteins with cofactors like ATP and Mg²⁺.
 
-This is the protein/biomolecular extension of [MC-Engine-1-DU-PME](https://github.com/dgazgalis/MC-Engine-1-DU-PME). It keeps the same deferred-update smooth particle-mesh Ewald (DU-PME) reciprocal core, OpenMM SPME conventions (`kCoulomb = 138.93545764438198 kJ mol^-1 nm e^-2`, cardinal B-splines with OpenMM modulus repair, strict IEEE-754 `/fp:precise` / `-fno-fast-math`), and single header-only dependency ([pocketfft](third_party/pocketfft/LICENSE.md)).
+It builds on [MC-Engine-1-DU-PME](https://github.com/dgazgalis/MC-Engine-1-DU-PME). The reciprocal-space engine is the same exact deferred-update PME (DU-PME) code, matching OpenMM's SPME conventions (`kCoulomb = 138.93545764438198 kJ mol^-1 nm e^-2`, cardinal B-splines with modulus repair, strict IEEE-754 math). The C++ engine has no external dependencies beyond vendored [pocketfft](third_party/pocketfft/LICENSE.md).
 
 ## What Changed from MC-Engine-1-DU-PME
 
-- **Multiple mobile species** via `[species NAME]` blocks (old single-species configs still parse unchanged).
-- **Non-neutral hosts and charged species** (e.g. protein + ATP⁴⁻ + Mg²⁺ + protonated amine fragments), including OpenMM's uniform neutralizing background term $U_{\text{bg}} = -\frac{k_e \pi}{2 \alpha^2 V} Q_{\text{tot}}^2$.
-- **Polyatomic fragments**: explicit OpenMM 1-2/1-3 exclusions, 1-4 scaled Coulomb/LJ exceptions, and 1-5+ nonbonded pairs (`intra_mode = exceptions`), rotation about the molecular geometric center (`pivot = com`), and automatic vacuum reference subtraction (`gas_reference = auto`) so $B_{\text{ref}} = 0$ is a 1 M ideal gas.
-- **SACP and $B$-titration subcommands**: `sacp` (optional opening load phase, down/up sweeps, block SEs, PDB trajectory frames, OpenDX occupancy grids) and `titration` (nearest-neighbor $B$-replica exchange and one-site Langmuir $B_{1/2}$ fit).
-- **Python prep and analysis CLIs**: `dupme-prep`, `dupme-oracle` (OpenMM Reference energy check), and `dupme-analyze` (pose clustering, $B_{1/2}$, host contacts, PyMOL script).
+- **Multiple mobile species:** Define one or more `[species NAME]` blocks (e.g. fragment + water). Single-species configs from `MC-Engine-1-DU-PME` still work as-is.
+- **Charged hosts and fragments:** Allows non-neutral hosts (protein + ATP⁴⁻ + Mg²⁺) and charged probes (e.g. protonated amines). Includes OpenMM's neutralizing background term, $U_{\text{bg}} = -\frac{k_e \pi}{2 \alpha^2 V} Q_{\text{tot}}^2$.
+- **Polyatomic fragments:** Supports OpenMM 1-2/1-3 exclusions, 1-4 scaled Coulomb/LJ exceptions, and 1-5+ nonbonded pairs (`intra_mode = exceptions`). Rotations pivot around the geometric center (`pivot = com`), and `gas_reference = auto` subtracts the vacuum intramolecular energy so $B_{\text{ref}} = 0$ is a 1 M ideal gas.
+- **SACP and $B$-titration:** `sacp` runs an optional load phase followed by down/up sweeps with block errors, PDB frames, and OpenDX occupancy grids. `titration` runs fixed $B$ ladders with optional $B$-replica exchange and a one-site Langmuir fit.
+- **Python prep and analysis:** `dupme-prep` builds inputs from PDB/SMILES/OpenMM XML, `dupme-oracle` checks energies against OpenMM Reference, and `dupme-analyze` clusters poses into ranked binding sites with a PyMOL script.
 
 ## Install
 
