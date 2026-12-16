@@ -1,6 +1,6 @@
 # Changelog
 
-## v1.0.0 — Initial Release
+## v1.0.0 — Protein MC Engine 1 Initial Release
 
 Production biomolecular GCMC & SACP engine built on the exact DU-PME core of [`MC-Engine-1-DU-PME`](https://github.com/dgazgalis/MC-Engine-1-DU-PME).
 

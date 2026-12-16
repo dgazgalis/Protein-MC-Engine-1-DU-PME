@@ -1,4 +1,4 @@
-# MC Engine 1 — Biomolecular GCMC & SACP with DU-PME
+# Protein MC Engine 1 — Biomolecular GCMC & SACP with DU-PME
 
 [![CI](https://github.com/dgazgalis/dupme-gcmc/actions/workflows/ci.yml/badge.svg)](https://github.com/dgazgalis/dupme-gcmc/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)

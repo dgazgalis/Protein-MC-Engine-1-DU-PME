@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "dupme-gcmc"
 version = "1.0.0"
-description = "MC Engine 1 — Biomolecular GCMC & SACP with DU-PME (exact OpenMM SPME parity for protein-cofactor-fragment systems)"
+description = "Protein MC Engine 1 — Biomolecular GCMC & SACP with DU-PME (exact OpenMM SPME parity for protein-cofactor-fragment systems)"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.9"
