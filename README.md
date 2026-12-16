@@ -1,6 +1,6 @@
 # Protein MC Engine 1 — Biomolecular GCMC & SACP with DU-PME
 
-[![CI](https://github.com/dgazgalis/dupme-gcmc/actions/workflows/ci.yml/badge.svg)](https://github.com/dgazgalis/dupme-gcmc/actions/workflows/ci.yml)
+[![CI](https://github.com/dgazgalis/Protein-MC-Engine-1-DU-PME/actions/workflows/ci.yml/badge.svg)](https://github.com/dgazgalis/Protein-MC-Engine-1-DU-PME/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 Standalone, pip- and CMake-installable C++17 + Python **Grand Canonical Monte Carlo (GCMC)** and **Simulated Annealing of Chemical Potential (SACP)** engine (`dupme-gcmc`) for **protein + cofactor (e.g., ATP, Mg²⁺) + small-molecule fragment (+ optional water)** binding-site mapping with exact **OpenMM Reference-platform SPME parity**.
@@ -27,24 +27,40 @@ Built directly on the exact Deferred-Update Smooth Particle-Mesh Ewald (**DU-PME
 
 ## Installation
 
-Requires a C++17 compiler (GCC, Clang, or MSVC) and CMake >= 3.16.
+Requires a C++17 compiler (GCC, Clang, or MSVC) and CMake >= 3.16 (on Windows, MSVC `cl.exe` via Visual Studio 2019/2022 Build Tools is also auto-detected automatically).
 
-### Option 1: Install via `pip` (Recommended)
+### Option 1: Conda / Mamba + `pip` (Recommended Full Setup — includes OpenMM & RDKit)
 
-Compiles the C++17 `dupme_gcmc` binary, bundles it and the standard templates into the `dupme_gcmc` Python package, and installs the `dupme-gcmc`, `dupme-prep`, `dupme-analyze`, and `dupme-oracle` CLI commands:
+Creates a clean environment with the C++ toolchain, OpenMM, and RDKit, compiles the C++17 `dupme_gcmc` binary, and installs `dupme-gcmc`, `dupme-prep`, `dupme-analyze`, and `dupme-oracle` onto `PATH`:
 
 ```bash
-git clone https://github.com/dgazgalis/dupme-gcmc.git
-cd dupme-gcmc
+mamba create -n dupme-gcmc -c conda-forge python=3.12 numpy scipy openmm rdkit cmake cxx-compiler
+mamba activate dupme-gcmc
+
+git clone https://github.com/dgazgalis/Protein-MC-Engine-1-DU-PME.git
+cd Protein-MC-Engine-1-DU-PME
 pip install .
 
 # Verify the compiled C++17 engine (23 algebraic, charged-bg, 1-4/1-5+, DU-PME vs Full, and Poisson checks):
 dupme-gcmc selftest
 ```
 
-For system preparation (`dupme-prep`) and OpenMM energy cross-checking (`dupme-oracle`), install OpenMM and RDKit (e.g., `conda install -c conda-forge openmm rdkit` or `pip install ".[prep]"`).
+### Option 2: Direct `pip install` into an Existing Python Environment
 
-### Option 2: Standalone CMake Build & Install
+If you already have a C++17 compiler and CMake (or MSVC Build Tools on Windows):
+
+```bash
+pip install git+https://github.com/dgazgalis/Protein-MC-Engine-1-DU-PME.git
+# or from a local clone:
+pip install .
+# editable / developer install:
+pip install --no-build-isolation -e .
+```
+
+- On Windows without Administrator rights, add `--user` (`pip install --user .`). If your user `Scripts` folder is not on `PATH`, run via `python -m dupme_gcmc selftest` (and `python -m dupme_gcmc.prep_system`, `python -m dupme_gcmc.analyze_sacp`, `python -m dupme_gcmc.openmm_oracle`).
+- To install optional preparation/oracle packages via pip instead of conda: `pip install ".[prep]"`.
+
+### Option 3: Standalone CMake Build & Install (C++ Binary Only)
 
 ```bash
 cmake -B build -DCMAKE_BUILD_TYPE=Release
@@ -57,7 +73,7 @@ Direct compiler scripts are also included:
 - **Linux / macOS / WSL (GCC/Clang with `-O3 -march=native`):** `bash build_gcc.sh`
 - **Windows (MSVC 2022, auto-detected via `vswhere`):** `cmd /c build_msvc.bat`
 
-> **Performance note on Windows (MSVC):** `pocketfft` disables SIMD vectorization under MSVC (~1.7–2× slower FFTs than GCC/Clang `-O3 -march=native`). Use `build_gcc.sh` on Linux/WSL for production timing runs.
+> **Performance note on Windows (MSVC):** `pocketfft` disables SIMD vectorization under MSVC (~1.7–2× slower FFTs than GCC/Clang `-O3 -march=native`). Use `build_gcc.sh` (or `pip install .` inside Linux/WSL) for production timing runs.
 
 ---
 
