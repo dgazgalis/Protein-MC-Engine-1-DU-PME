@@ -1,0 +1,46 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dupme-gcmc"
+version = "1.0.0"
+description = "Production multi-species DU-PME Grand Canonical Monte Carlo & SACP engine with exact OpenMM SPME parity"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.9"
+keywords = ["GCMC", "SACP", "PME", "SPME", "DU-PME", "Monte Carlo", "drug discovery", "OpenMM"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Science/Research",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: C++",
+  "Programming Language :: Python :: 3",
+  "Topic :: Scientific/Engineering :: Chemistry",
+  "Topic :: Scientific/Engineering :: Physics",
+]
+dependencies = [
+  "numpy>=1.24",
+  "scipy>=1.10",
+]
+
+[project.optional-dependencies]
+prep = [
+  "openmm>=8.0",
+  "rdkit>=2023.9",
+]
+
+[project.scripts]
+dupme-gcmc = "dupme_gcmc.cli:main"
+dupme-prep = "dupme_gcmc.prep_system:main"
+dupme-analyze = "dupme_gcmc.analyze_sacp:main"
+dupme-oracle = "dupme_gcmc.openmm_oracle:main"
+
+[tool.setuptools]
+include-package-data = true
+
+[tool.setuptools.packages.find]
+include = ["dupme_gcmc*"]
+
+[tool.setuptools.package-data]
+dupme_gcmc = ["bin/*", "fixtures/*"]

@@ -1,0 +1,5 @@
+# Li-Merz 2013 12-6 CM Mg2+ for TIP3P (extracted from OpenMM amber14/tip3p.xml)
+name MG
+intra_mode all_excluded
+# x(nm) y(nm) z(nm) q(e) sigma(nm) epsilon(kJ/mol) atom_name element
+0 0 0 2 0.2423244513341723 0.042686716080000006 MG MG

@@ -1,0 +1,13 @@
+build/
+build_gcc/
+build_pip/
+dist/
+*.egg-info/
+results/
+runs/
+work/
+**/__pycache__/
+*.pyc
+*.pdb.tmp
+*.dx
+dupme_gcmc/bin/
