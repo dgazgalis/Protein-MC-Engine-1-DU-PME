@@ -25,8 +25,21 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
-import openmm as mm
-from openmm import unit
+
+try:
+    import openmm as mm
+    from openmm import unit
+except ImportError:
+    mm = None  # type: ignore[assignment]
+    unit = None  # type: ignore[assignment]
+
+
+def _require_openmm() -> None:
+    if mm is None:
+        raise ImportError(
+            "OpenMM is required for dupme-oracle. Install via conda/mamba "
+            "(`mamba install -c conda-forge openmm`) or `pip install 'dupme-gcmc[prep]'`."
+        )
 
 
 @dataclass
@@ -201,6 +214,7 @@ def _eval_openmm_system(
     exceptions: List[Tuple[int, int, float, float, float]],
     use_dispersion_correction: bool = False,
 ) -> Dict[str, float]:
+    _require_openmm()
     system = mm.System()
     system.setDefaultPeriodicBoxVectors(
         mm.Vec3(box[0], 0.0, 0.0), mm.Vec3(0.0, box[1], 0.0), mm.Vec3(0.0, 0.0, box[2])
@@ -238,6 +252,7 @@ def _eval_openmm_system(
 
 
 def evaluate_config_openmm(cfg_path: Path) -> Dict[str, object]:
+    _require_openmm()
     cfg = parse_config(cfg_path)
     if cfg.order != 5:
         raise ValueError(f"OpenMM Reference PME uses B-spline order 5; config has order={cfg.order}")

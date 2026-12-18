@@ -21,8 +21,22 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
-import openmm as mm
-from openmm import app, unit
+
+try:
+    import openmm as mm
+    from openmm import app, unit
+except ImportError:
+    mm = None  # type: ignore[assignment]
+    app = None  # type: ignore[assignment]
+    unit = None  # type: ignore[assignment]
+
+
+def _require_openmm() -> None:
+    if mm is None:
+        raise ImportError(
+            "OpenMM is required for dupme-prep. Install via conda/mamba "
+            "(`mamba install -c conda-forge openmm`) or `pip install 'dupme-gcmc[prep]'`."
+        )
 
 from . import builtin_params as BP
 from . import engine_exec as EX
@@ -50,6 +64,7 @@ def openmm_pme_defaults(box: Tuple[float, float, float], cutoff: float, tol: flo
 
 
 def _filter_pdb_residues(pdb_path: Path, keep_predicate) -> Tuple[app.Topology, List[mm.Vec3]]:
+    _require_openmm()
     pdb = app.PDBFile(str(pdb_path))
     mod = app.Modeller(pdb.topology, pdb.positions)
     to_delete = [r for r in mod.topology.residues() if not keep_predicate(r)]
@@ -76,6 +91,7 @@ def parameterize_host_from_pdb(
     strip_resnames: Optional[List[str]] = None,
 ) -> List[Dict[str, object]]:
     """Parameterize Protein + ATP + Mg2+ (+ optional waters) from a PDB into host site dicts."""
+    _require_openmm()
     strip_set = set(strip_resnames or [])
     pdb = app.PDBFile(str(pdb_path))
 
@@ -186,6 +202,7 @@ def parameterize_host_from_pdb(
 
 def parameterize_host_from_openmm_xml(sys_xml: Path, pdb_path: Path) -> List[Dict[str, object]]:
     """Direct OpenMM System XML + PDB importer for 100% custom force fields."""
+    _require_openmm()
     system = mm.XmlSerializer.deserialize(sys_xml.read_text())
     pdb = app.PDBFile(str(pdb_path))
     params, _, _ = BP.extract_openmm_nonbonded(system)
@@ -215,6 +232,7 @@ def parameterize_fragment_from_openmm(
     name: str = "FRG",
     exclude_all_intra: bool = False,
 ) -> Dict[str, object]:
+    _require_openmm()
     pdb = app.PDBFile(str(frag_pdb))
     if frag_sys_xml is not None:
         system = mm.XmlSerializer.deserialize(frag_sys_xml.read_text())

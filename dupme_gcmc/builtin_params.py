@@ -15,8 +15,22 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
-import openmm as mm
-from openmm import app, unit
+
+try:
+    import openmm as mm
+    from openmm import app, unit
+except ImportError:
+    mm = None  # type: ignore[assignment]
+    app = None  # type: ignore[assignment]
+    unit = None  # type: ignore[assignment]
+
+
+def _require_openmm() -> None:
+    if mm is None:
+        raise ImportError(
+            "OpenMM is required for this operation. Install via conda/mamba "
+            "(`mamba install -c conda-forge openmm`) or `pip install 'dupme-gcmc[prep]'`."
+        )
 
 
 @dataclass
@@ -29,6 +43,7 @@ class AtomParam:
 
 
 def _openmm_data_dir() -> Path:
+    _require_openmm()
     return Path(app.__file__).resolve().parent / "data"
 
 
@@ -214,6 +229,7 @@ def extract_openmm_nonbonded(
     Handles both standard AMBER NonbondedForce AND CHARMM36 (charges in NonbondedForce,
     LJ in LennardJonesForce). Returns (params, exceptions, n_nbfix_pairs).
     """
+    _require_openmm()
     nb_force: Optional[mm.NonbondedForce] = None
     lj_force = None
     lj14_force: Optional[mm.CustomBondForce] = None
