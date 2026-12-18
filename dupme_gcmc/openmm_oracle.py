@@ -67,6 +67,7 @@ class ParsedConfig:
     order: int
     host_file: Optional[Path]
     species: List[Dict[str, Optional[Path]]]
+    dispersion_correction: bool = False
 
 
 def parse_template(path: Path, fallback_name: str = "MOL") -> Template:
@@ -136,6 +137,7 @@ def parse_config(cfg_path: Path) -> ParsedConfig:
     alpha = 0.0
     mesh = (32, 32, 32)
     order = 5
+    dispersion_correction = False
     host_file: Optional[Path] = None
     species: List[Dict[str, Optional[Path]]] = []
     legacy: Dict[str, Optional[Path]] = {"name": "MOL", "template_file": None, "positions_file": None}
@@ -173,6 +175,8 @@ def parse_config(cfg_path: Path) -> ParsedConfig:
             mesh = tuple(int(x) for x in v.split())
         elif k == "order":
             order = int(v)
+        elif k == "dispersion_correction":
+            dispersion_correction = int(v) != 0
         elif k == "host_file":
             host_file = res(v) if v else None
         elif k == "template_file":
@@ -183,7 +187,8 @@ def parse_config(cfg_path: Path) -> ParsedConfig:
     if not species:
         species = [legacy]
     return ParsedConfig(box=box, cutoff=cutoff, alpha=alpha, mesh=mesh, order=order,
-                        host_file=host_file, species=species)
+                        host_file=host_file, species=species,
+                        dispersion_correction=dispersion_correction)
 
 
 def _eval_openmm_system(
@@ -194,6 +199,7 @@ def _eval_openmm_system(
     positions: List[Tuple[float, float, float]],
     params: List[Tuple[float, float, float]],
     exceptions: List[Tuple[int, int, float, float, float]],
+    use_dispersion_correction: bool = False,
 ) -> Dict[str, float]:
     system = mm.System()
     system.setDefaultPeriodicBoxVectors(
@@ -203,7 +209,7 @@ def _eval_openmm_system(
     nb.setNonbondedMethod(mm.NonbondedForce.PME)
     nb.setCutoffDistance(cutoff)
     nb.setPMEParameters(alpha, mesh[0], mesh[1], mesh[2])
-    nb.setUseDispersionCorrection(False)
+    nb.setUseDispersionCorrection(use_dispersion_correction)
     nb.setUseSwitchingFunction(False)
     nb.setForceGroup(0)
     nb.setReciprocalSpaceForceGroup(1)
@@ -297,12 +303,14 @@ def evaluate_config_openmm(cfg_path: Path) -> Dict[str, object]:
             host_close_exc.append((int(i), int(j), 0.0, 1.0, 0.0))
 
     res_full = _eval_openmm_system(
-        cfg.box, cfg.cutoff, cfg.alpha, cfg.mesh, full_pos, full_par, host_close_exc + full_exc
+        cfg.box, cfg.cutoff, cfg.alpha, cfg.mesh, full_pos, full_par, host_close_exc + full_exc,
+        use_dispersion_correction=cfg.dispersion_correction,
     )
     host_direct = 0.0
     if host_pos:
         res_host = _eval_openmm_system(
-            cfg.box, cfg.cutoff, cfg.alpha, cfg.mesh, host_pos, host_par, host_close_exc
+            cfg.box, cfg.cutoff, cfg.alpha, cfg.mesh, host_pos, host_par, host_close_exc,
+            use_dispersion_correction=cfg.dispersion_correction,
         )
         host_direct = res_host["group0"]
 

@@ -73,10 +73,21 @@ struct Config {
     int refresh_every = 8;
     int pending_age_limit = 32;
     size_t pending_capacity = 8192;
+    bool use_subbox = true;               // auto-enable exact (2L)^3 ToeplitzSubBox for spherical pockets
+    bool coalesce_pending = true;         // exact per-molecule pending state coalescing
+    bool patch_toeplitz = true;           // exact Patch-Toeplitz own_term / large cross_term
+    int patch_toeplitz_min_sites = 16;    // switch own_term to PatchToeplitz at >= this many staged charges
     bool static_restore_self = false;
     bool pgp_full_restore_self = false;
     bool pgp_full_literal = true;
     double sf_tol = 1e-8;
+
+    // Physics / sampling accelerators (exact detailed balance)
+    bool dispersion_correction = false;   // OpenMM exact analytical isotropic LJ tail correction
+    bool cavity_bias = true;              // exact fixed-host cavity-biased insertion sampling (when host non-empty)
+    double cavity_grid_spacing = 0.075;   // nm
+    double cavity_core_radius = 0.18;     // nm (voxels closer than this to a host LJ atom get cavity_min_weight)
+    double cavity_min_weight = 0.01;      // strictly positive weight inside host core (ergodic & exact)
 
     // Multi-species definitions (at least 1 after read_config).
     std::vector<SpeciesConfig> species;
@@ -120,6 +131,7 @@ struct Config {
     int sacp_blocks = 8;
     std::string windows_csv;
     long long rex_every = 0;       // titration replica-exchange interval (0 = disabled)
+    int titration_threads = 0;     // 0 = auto (min(R, hardware_concurrency)); 1 = serial
 
     int resolve_species_index(const std::string& spec) const;
 };

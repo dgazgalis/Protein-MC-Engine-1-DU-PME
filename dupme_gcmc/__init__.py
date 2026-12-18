@@ -5,7 +5,7 @@ from pathlib import Path
 
 from .engine_exec import find_exe, run_engine
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 __all__ = ["__version__", "find_exe", "run_engine", "fixture_path"]
 
 

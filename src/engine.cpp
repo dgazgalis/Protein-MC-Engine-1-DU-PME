@@ -1,15 +1,21 @@
-// engine.cpp: multi-species GCMC/NVT driver, OpenDX occupancy grid, traditional SACP sweep,
-// and equilibrium B-titration (with optional B-replica exchange).
+// engine.cpp: multi-species GCMC/NVT driver with exact w_del/w_ins Hastings ratio, NaN-proof
+// acceptance, steric clash short-circuit, exact fixed-host cavity bias, OpenDX occupancy grid,
+// SACP sweep runner, and shared-memory multi-threaded B-REX equilibrium titration.
 #include "engine.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <map>
+#include <mutex>
+#include <thread>
 
 namespace dupme {
 
@@ -26,6 +32,123 @@ const char* kind_name(MoveKind k) {
     return "?";
 }
 
+// ------------------------------------------------------------------ CavityGrid
+std::shared_ptr<const CavityGrid> CavityGrid::build(const Box& box, const SpeciesConfig& sc,
+                                                    const SharedHost& host, double spacing,
+                                                    double core_radius, double min_weight) {
+    if (host.atoms.empty() || sc.move_weights[0] <= 0.0 || sc.move_weights[1] <= 0.0) return nullptr;
+    const double r_core = std::min(core_radius, host.cutoff);
+    auto cg = std::make_shared<CavityGrid>();
+    cg->box = box;
+    cg->region = sc.region;
+    cg->center = sc.sphere_center;
+    cg->radius = sc.sphere_radius;
+
+    if (sc.region == RegionKind::Sphere) {
+        for (int a = 0; a < 3; ++a) {
+            if (2.0 * sc.sphere_radius >= box.L[a] - 2.0 * spacing) {
+                return nullptr;  // sphere nearly fills periodic box; fall back to uniform sphere
+            }
+        }
+        cg->h = {spacing, spacing, spacing};
+        for (int a = 0; a < 3; ++a) {
+            cg->n[a] = std::max(1, static_cast<int>(std::ceil(2.0 * sc.sphere_radius / spacing)));
+            cg->half_span[a] = 0.5 * static_cast<double>(cg->n[a]) * spacing;
+        }
+        cg->vox_vol = spacing * spacing * spacing;
+    } else {
+        for (int a = 0; a < 3; ++a) {
+            cg->n[a] = std::max(1, static_cast<int>(std::round(box.L[a] / spacing)));
+            cg->h[a] = box.L[a] / static_cast<double>(cg->n[a]);
+            cg->half_span[a] = 0.5 * box.L[a];
+        }
+        cg->vox_vol = cg->h[0] * cg->h[1] * cg->h[2];
+    }
+
+    const size_t total_vox = static_cast<size_t>(cg->n[0]) * cg->n[1] * cg->n[2];
+    cg->weights.assign(total_vox, 0.0);
+    cg->active_idx.reserve(total_vox);
+    cg->active_cdf.reserve(total_vox);
+
+    const double r_pad2 = (sc.sphere_radius + 1e-9) * (sc.sphere_radius + 1e-9);
+    size_t n_open = 0, n_active = 0;
+    double cum = 0.0;
+
+    for (int ix = 0; ix < cg->n[0]; ++ix) {
+        for (int iy = 0; iy < cg->n[1]; ++iy) {
+            for (int iz = 0; iz < cg->n[2]; ++iz) {
+                const size_t flat = (static_cast<size_t>(ix) * cg->n[1] + iy) * cg->n[2] + iz;
+                Vec3 vc;
+                if (sc.region == RegionKind::Sphere) {
+                    const double lo_x = -cg->half_span.x + ix * cg->h.x, hi_x = lo_x + cg->h.x;
+                    const double lo_y = -cg->half_span.y + iy * cg->h.y, hi_y = lo_y + cg->h.y;
+                    const double lo_z = -cg->half_span.z + iz * cg->h.z, hi_z = lo_z + cg->h.z;
+                    const double dx = (0.0 < lo_x) ? lo_x : (0.0 > hi_x ? -hi_x : 0.0);
+                    const double dy = (0.0 < lo_y) ? lo_y : (0.0 > hi_y ? -hi_y : 0.0);
+                    const double dz = (0.0 < lo_z) ? lo_z : (0.0 > hi_z ? -hi_z : 0.0);
+                    if (dx * dx + dy * dy + dz * dz > r_pad2) continue;  // 100% outside sphere
+                    vc = sc.sphere_center + Vec3{lo_x + 0.5 * cg->h.x, lo_y + 0.5 * cg->h.y, lo_z + 0.5 * cg->h.z};
+                } else {
+                    vc = Vec3{(ix + 0.5) * cg->h.x, (iy + 0.5) * cg->h.y, (iz + 0.5) * cg->h.z};
+                }
+                const bool blocked = host.any_lj_within(vc, r_core);
+                const double w = blocked ? min_weight : 1.0;
+                cg->weights[flat] = w;
+                cum += w;
+                cg->active_idx.push_back(static_cast<int>(flat));
+                cg->active_cdf.push_back(cum);
+                ++n_active;
+                if (!blocked) ++n_open;
+            }
+        }
+    }
+    if (n_active == 0 || cum <= 0.0) return nullptr;
+    cg->total_W = cum;
+    cg->eff_volume = cum * cg->vox_vol;
+    cg->open_fraction = static_cast<double>(n_open) / static_cast<double>(n_active);
+    return cg;
+}
+
+bool CavityGrid::sample(double u_vox, double ux, double uy, double uz, Vec3& out_origin) const {
+    const double target = u_vox * total_W;
+    auto it = std::upper_bound(active_cdf.begin(), active_cdf.end(), target);
+    const size_t pos = (it == active_cdf.end()) ? (active_idx.size() - 1)
+                                                : static_cast<size_t>(it - active_cdf.begin());
+    const int flat = active_idx[pos];
+    const int iz = flat % n[2];
+    const int iy = (flat / n[2]) % n[1];
+    const int ix = flat / (n[1] * n[2]);
+
+    if (region == RegionKind::Sphere) {
+        const Vec3 d{-half_span.x + (ix + ux) * h.x,
+                     -half_span.y + (iy + uy) * h.y,
+                     -half_span.z + (iz + uz) * h.z};
+        if (dot(d, d) > radius * radius) return false;
+        out_origin = center + d;
+        return true;
+    }
+    out_origin = Vec3{(ix + ux) * h.x, (iy + uy) * h.y, (iz + uz) * h.z};
+    return true;
+}
+
+double CavityGrid::weight_of(Vec3 origin) const {
+    int idx[3];
+    if (region == RegionKind::Sphere) {
+        const Vec3 d = box.minimg(origin - center);
+        for (int a = 0; a < 3; ++a) {
+            int i = static_cast<int>(std::floor((d[a] + half_span[a]) / h[a]));
+            idx[a] = std::max(0, std::min(n[a] - 1, i));
+        }
+    } else {
+        for (int a = 0; a < 3; ++a) {
+            double t = origin[a] * box.invL[a];
+            t -= std::floor(t);
+            idx[a] = std::max(0, std::min(n[a] - 1, static_cast<int>(t * n[a])));
+        }
+    }
+    return weights[(static_cast<size_t>(idx[0]) * n[1] + idx[1]) * n[2] + idx[2]];
+}
+
 // ------------------------------------------------------------------ OccupancyGrid (OpenDX)
 OccupancyGrid::OccupancyGrid(Vec3 box, Vec3 origin, Vec3 extent, double spacing)
     : box_(box), origin_(origin), spacing_(spacing) {
@@ -38,7 +161,6 @@ void OccupancyGrid::accumulate(Vec3 pos) {
     int idx[3];
     for (int a = 0; a < 3; ++a) {
         double d = pos[a] - origin_[a];
-        // Wrap into [0, box[a]) relative to origin for whole-box grids, or minimum image for subregions.
         if (n_[a] * spacing_ >= box_[a] - 1e-9) {
             d -= box_[a] * std::floor(d / box_[a]);
         } else {
@@ -58,7 +180,6 @@ void OccupancyGrid::write_dx(const std::string& path, const std::string& label) 
     if (path.empty() || counts_.empty()) return;
     FILE* fp = std::fopen(path.c_str(), "w");
     require(fp != nullptr, "cannot write OpenDX grid " + path);
-    // OpenDX in Angstroms (nm * 10) for direct PyMOL / ChimeraX alignment with PDB coordinates.
     const double hA = spacing_ * 10.0;
     const double norm = n_frames_ > 0 ? 1.0 / static_cast<double>(n_frames_) : 1.0;
     std::fprintf(fp, "# dupme_gcmc occupancy grid (%s, frames=%lld, units=molecules/voxel/frame)\n",
@@ -93,25 +214,88 @@ static OccupancyGrid make_grid_for_species(const Config& cfg, int sp) {
     return OccupancyGrid(cfg.box, Vec3{0, 0, 0}, cfg.box, cfg.grid_spacing);
 }
 
+// ------------------------------------------------------------------ SharedResources
+SharedResources build_shared_resources(const Config& cfg, std::vector<MolTemplate> templates,
+                                       std::vector<std::vector<Vec3>> positions,
+                                       const std::vector<HostSite>& host) {
+    SharedResources res;
+    res.templates = std::move(templates);
+    res.initial_positions = std::move(positions);
+    const Box box(cfg.box);
+    if (!host.empty()) res.host = SharedHost::build(box, cfg.cutoff, cfg.alpha, host);
+    res.mesh = std::make_shared<Mesh>(cfg.box, cfg.mesh, cfg.alpha, cfg.order);
+    res.cavities.resize(cfg.species.size());
+    if (cfg.cavity_bias && res.host) {
+        for (size_t sp = 0; sp < cfg.species.size(); ++sp) {
+            res.cavities[sp] = CavityGrid::build(box, cfg.species[sp], *res.host,
+                                                 cfg.cavity_grid_spacing, cfg.cavity_core_radius,
+                                                 cfg.cavity_min_weight);
+        }
+    }
+    return res;
+}
+
+SharedResources load_shared_resources(const Config& cfg) {
+    std::vector<MolTemplate> tmpls;
+    std::vector<std::vector<Vec3>> pos_list;
+    tmpls.reserve(cfg.species.size());
+    pos_list.reserve(cfg.species.size());
+    for (const auto& sc : cfg.species) {
+        tmpls.push_back(read_template(sc.template_file, sc.name));
+        std::vector<Vec3> pos;
+        if (!sc.positions_file.empty()) pos = read_positions(sc.positions_file);
+        pos_list.push_back(std::move(pos));
+    }
+    std::vector<HostSite> host;
+    if (!cfg.host_file.empty()) host = read_host(cfg.host_file);
+    return build_shared_resources(cfg, std::move(tmpls), std::move(pos_list), host);
+}
+
 // ------------------------------------------------------------------ Engine
 Engine::Engine(const Config& c, std::vector<MolTemplate> templates,
                std::vector<std::vector<Vec3>> positions, bool compute_energy,
                const std::vector<HostSite>& host)
     : cfg(c),
-      sys(Box(c.box), std::move(templates), std::move(positions), c.species, c.cutoff, c.alpha),
-      mesh(c.box, c.mesh, c.alpha, c.order),
+      sys(Box(c.box), std::move(templates), std::move(positions), c.species, c.cutoff, c.alpha,
+          c.dispersion_correction),
+      mesh_ptr(std::make_shared<Mesh>(c.box, c.mesh, c.alpha, c.order)),
+      mesh(*mesh_ptr),
       beta(1.0 / (kBoltzmann * c.temperature)) {
+    if (!host.empty()) sys.set_host(host);
+    cavities_.resize(cfg.species.size());
+    if (cfg.cavity_bias && sys.shared_host()) {
+        for (size_t sp = 0; sp < cfg.species.size(); ++sp) {
+            cavities_[sp] = CavityGrid::build(sys.box(), cfg.species[sp], *sys.shared_host(),
+                                              cfg.cavity_grid_spacing, cfg.cavity_core_radius,
+                                              cfg.cavity_min_weight);
+        }
+    }
+    finish_init(compute_energy);
+}
+
+Engine::Engine(const Config& c, const SharedResources& shared, bool compute_energy)
+    : cfg(c),
+      sys(Box(c.box), shared.templates, shared.initial_positions, c.species, c.cutoff, c.alpha,
+          c.dispersion_correction),
+      mesh_ptr(shared.mesh),
+      mesh(*mesh_ptr),
+      beta(1.0 / (kBoltzmann * c.temperature)),
+      cavities_(shared.cavities) {
+    if (shared.host) sys.set_shared_host(shared.host);
+    finish_init(compute_energy);
+}
+
+void Engine::finish_init(bool compute_energy) {
     species_B_.resize(cfg.species.size());
     for (size_t sp = 0; sp < cfg.species.size(); ++sp)
         species_B_[sp] = cfg.species[sp].effective_B(cfg.box, cfg.v_ref);
-    if (!host.empty()) sys.set_host(host);
     for (int sp = 0; sp < sys.n_species(); ++sp) {
         if (cfg.species[sp].region == RegionKind::Sphere) {
             require(cfg.species[sp].sphere_radius > 0.0, "sphere radius must be > 0");
             sys.partition_stationary(sp, [this, sp](Vec3 p) { return in_region(sp, p); });
         }
     }
-    recip = make_recip(cfg, mesh);
+    recip = make_recip(cfg, mesh, sys);
     recip->initialize(sys);
     if (compute_energy) U = scratch_mode();
 }
@@ -146,7 +330,6 @@ void Engine::draw(Xoshiro256& rng, double* u) const {
 }
 
 void Engine::wrap(int sp, std::vector<Vec3>& pose) const {
-    // Shift molecule rigidly by whole box vectors so its origin lies in [0, L).
     const Box& b = sys.box();
     const Vec3 orig = sys.pose_origin(sp, pose.data());
     for (int a = 0; a < 3; ++a) {
@@ -196,7 +379,12 @@ Proposal Engine::propose(const double* u) const {
             return P;
         }
         Vec3 o;
-        if (sc.region == RegionKind::Box) {
+        if (cavity_bias_active(P.sp)) {
+            if (!cavities_[P.sp]->sample(u[9], u[2], u[3], u[4], o)) {
+                P.possible = false;
+                return P;
+            }
+        } else if (sc.region == RegionKind::Box) {
             o = {u[2] * cfg.box.x, u[3] * cfg.box.y, u[4] * cfg.box.z};
         } else {
             const double r = sc.sphere_radius * std::cbrt(u[2]);
@@ -275,17 +463,47 @@ StepResult Engine::step(const Proposal& P) {
     r.n_after = N;
     if (!P.possible) return r;
 
+    const auto& sc = cfg.species[P.sp];
+    const double B = species_B_[P.sp];
     const Vec3* np = P.has_new ? P.newpose.data() : nullptr;
     const Vec3* op = P.has_old ? P.oldpose.data() : nullptr;
+
+    // Conservative hard steric-clash early-rejection threshold (kJ/mol):
+    // far above any physically possible electrostatic stabilization, guaranteeing exp(-beta * dU) == 0.0
+    // in IEEE-754 double while short-circuiting dead protein clashes BEFORE recip->price().
+    const double min_box = std::min({cfg.box.x, cfg.box.y, cfg.box.z});
+    const double q_scale = 10.0 * std::fabs(sys.self_per_molecule(P.sp)) +
+                           20.0 * kCoulomb * std::fabs(sys.net_charge(P.sp)) *
+                               (std::fabs(sys.total_charge()) + std::fabs(sys.net_charge(P.sp))) / min_box;
+    const double clash_lj_limit = std::max(1.0e4, (std::max(0.0, B) + 2000.0) / beta + q_scale + 5000.0);
+
     PairSums pn, po;
-    if (np) {
-        pn = sys.pose_vs_rest(P.sp, np, P.mol);
-        if (pn.overlap) {
-            r.dU = std::numeric_limits<double>::infinity();
-            return r;
+    if (P.kind == MoveKind::Insertion) {
+        if (np) {
+            pn = sys.pose_vs_rest(P.sp, np, P.mol, clash_lj_limit);
+            if (pn.overlap) {
+                ++n_clash_rejected;
+                r.dU = std::numeric_limits<double>::infinity();
+                return r;
+            }
+        }
+    } else {
+        if (op) {
+            po = sys.pose_vs_rest(P.sp, op, P.mol, 0.0);
+            if (po.overlap || !std::isfinite(po.lj) || !std::isfinite(po.real)) {
+                return r;
+            }
+        }
+        if (np) {
+            const double disp_clash = po.lj + clash_lj_limit;
+            pn = sys.pose_vs_rest(P.sp, np, P.mol, disp_clash > 0.0 ? disp_clash : clash_lj_limit);
+            if (pn.overlap) {
+                ++n_clash_rejected;
+                r.dU = std::numeric_limits<double>::infinity();
+                return r;
+            }
         }
     }
-    if (op) po = sys.pose_vs_rest(P.sp, op, P.mol);
 
     const double dlj = pn.lj - po.lj;
     const double dreal = pn.real - po.real;
@@ -299,6 +517,8 @@ StepResult Engine::step(const Proposal& P) {
         dexcl = -it.excl; de14 = -it.e14; dintra_nb = -it.intra_nb;
     }
 
+    const double ddisp = P.kind == MoveKind::Insertion ? sys.delta_disp(P.sp, +1)
+                         : P.kind == MoveKind::Deletion ? sys.delta_disp(P.sp, -1) : 0.0;
     const double dself = P.kind == MoveKind::Insertion ? sys.self_per_molecule(P.sp)
                          : P.kind == MoveKind::Deletion ? -sys.self_per_molecule(P.sp) : 0.0;
     const double dq = P.kind == MoveKind::Insertion ? sys.net_charge(P.sp)
@@ -310,7 +530,7 @@ StepResult Engine::step(const Proposal& P) {
     t_rec += seconds(Clock::now() - t0);
     ++n_priced;
 
-    const double dU_sys = dlj + dreal + dexcl + de14 + dintra_nb + dself + dbg + drec;
+    const double dU_sys = dlj + dreal + dexcl + de14 + dintra_nb + ddisp + dself + dbg + drec;
     const double dgas = P.kind == MoveKind::Insertion ? -sys.gas_ref(P.sp)
                         : P.kind == MoveKind::Deletion ? +sys.gas_ref(P.sp) : 0.0;
     const double dU_gcmc = dU_sys + dgas;
@@ -321,15 +541,42 @@ StepResult Engine::step(const Proposal& P) {
     r.dU_lj = dlj;
     r.dU_bg = dbg;
 
-    const double B = species_B_[P.sp];
-    double acc;
+    // Guard against NaN / +/-inf energy poisoning (std::min(1.0, NaN) would return 1.0!).
+    if (!std::isfinite(dU_gcmc)) return r;
+
+    const double w_ins = sc.move_weights[0];
+    const double w_del = sc.move_weights[1];
+    double acc = 0.0;
     switch (P.kind) {
-        case MoveKind::Insertion: acc = std::exp(B - beta * dU_gcmc) / (N + 1); break;
-        case MoveKind::Deletion: acc = N * std::exp(-B - beta * dU_gcmc); break;
-        default: acc = std::exp(-beta * dU_gcmc); break;
+        case MoveKind::Insertion: {
+            const double w_ratio = (w_ins > 0.0 && w_del > 0.0) ? (w_del / w_ins) : 1.0;
+            double cav_ratio = 1.0;
+            if (cavity_bias_active(P.sp)) {
+                const double w_vox = cavities_[P.sp]->weight_of(sys.pose_origin(P.sp, np));
+                if (w_vox <= 0.0) return r;
+                cav_ratio = cavities_[P.sp]->eff_volume / (sc.region_volume(cfg.box) * w_vox);
+            }
+            acc = w_ratio * cav_ratio * std::exp(B - beta * dU_gcmc) / static_cast<double>(N + 1);
+            break;
+        }
+        case MoveKind::Deletion: {
+            const double w_ratio = (w_ins > 0.0 && w_del > 0.0) ? (w_ins / w_del) : 1.0;
+            double cav_ratio = 1.0;
+            if (cavity_bias_active(P.sp)) {
+                const double w_vox = cavities_[P.sp]->weight_of(sys.pose_origin(P.sp, op));
+                if (w_vox <= 0.0) return r;
+                cav_ratio = (sc.region_volume(cfg.box) * w_vox) / cavities_[P.sp]->eff_volume;
+            }
+            acc = w_ratio * cav_ratio * static_cast<double>(N) * std::exp(-B - beta * dU_gcmc);
+            break;
+        }
+        default:
+            acc = std::exp(-beta * dU_gcmc);
+            break;
     }
-    acc = std::min(1.0, acc);
-    r.accepted = P.u_acc < acc;
+    if (std::isnan(acc)) return r;
+    r.accepted = (acc >= 1.0) || (P.u_acc < acc);
+
     if (r.accepted) {
         recip->accept();
         if (P.kind == MoveKind::Insertion) sys.insert(P.sp, np);
@@ -340,6 +587,7 @@ StepResult Engine::step(const Proposal& P) {
         U.excl += dexcl;
         U.e14 += de14;
         U.intra_nb += dintra_nb;
+        U.disp += ddisp;
         U.self += dself;
         U.bg += dbg;
         U.rec += drec;
@@ -358,6 +606,7 @@ std::string terms_json(const EnergyTerms& t, int nmol_total) {
         .num("U_excl", t.excl)
         .num("U_14", t.e14)
         .num("U_intra_nb", t.intra_nb)
+        .num("U_disp", t.disp)
         .num("U_self", t.self)
         .num("U_host_self", t.host_self)
         .num("U_bg", t.bg)
@@ -377,19 +626,8 @@ static void write_text(const std::string& path, const std::string& text) {
 }
 
 std::unique_ptr<Engine> load_engine(const Config& cfg, bool compute_energy) {
-    std::vector<MolTemplate> tmpls;
-    std::vector<std::vector<Vec3>> pos_list;
-    tmpls.reserve(cfg.species.size());
-    pos_list.reserve(cfg.species.size());
-    for (const auto& sc : cfg.species) {
-        tmpls.push_back(read_template(sc.template_file, sc.name));
-        std::vector<Vec3> pos;
-        if (!sc.positions_file.empty()) pos = read_positions(sc.positions_file);
-        pos_list.push_back(std::move(pos));
-    }
-    std::vector<HostSite> host;
-    if (!cfg.host_file.empty()) host = read_host(cfg.host_file);
-    return std::make_unique<Engine>(cfg, std::move(tmpls), std::move(pos_list), compute_energy, host);
+    const SharedResources shared = load_shared_resources(cfg);
+    return std::make_unique<Engine>(cfg, shared, compute_energy);
 }
 
 // ------------------------------------------------------------------ energy
@@ -416,6 +654,7 @@ int energy_command(const Config& cfg) {
         .num("U_excl", t.excl)
         .num("U_14", t.e14)
         .num("U_intra_nb", t.intra_nb)
+        .num("U_disp", t.disp)
         .num("U_self", t.self)
         .num("U_host_self", t.host_self)
         .num("U_bg", t.bg)
@@ -423,6 +662,7 @@ int energy_command(const Config& cfg) {
         .num("U_openmm_direct", t.openmm_direct())
         .num("U_openmm_recip", t.openmm_recip())
         .num("U_total", t.total())
+        .boolean("dispersion_correction", cfg.dispersion_correction)
         .integer("n_molecules", e.sys.total_molecules())
         .integer("host_sites", e.sys.n_host())
         .num("host_net_charge", e.sys.host_net_charge())
@@ -562,7 +802,6 @@ int run_command(const Config& cfg) {
     const EnergyTerms scratch = e.scratch_mode();
     const EnergyTerms scratch_pme = e.scratch_pme();
 
-    // Aggregate counts for backward-compatible top-level summary + detailed per-species array.
     long long tot_att[4] = {0, 0, 0, 0}, tot_acc[4] = {0, 0, 0, 0};
     long long tot_patt[4] = {0, 0, 0, 0}, tot_pacc[4] = {0, 0, 0, 0};
     std::vector<Json> sp_json;
@@ -590,6 +829,7 @@ int run_command(const Config& cfg) {
             .num("prod_mean_N", p_meanN[sp])
             .num("prod_var_N", p_steps > 0 ? p_m2N[sp] / p_steps : 0.0)
             .integer("saturated_attempts", saturated[sp])
+            .boolean("cavity_bias_active", e.cavity_bias_active(sp))
             .obj("attempted", sa)
             .obj("accepted", sc)
             .obj("prod_attempted", psa)
@@ -622,8 +862,12 @@ int run_command(const Config& cfg) {
         .integer("seed", static_cast<long long>(cfg.seed))
         .integer("order", cfg.order)
         .arr("mesh", std::vector<double>{double(cfg.mesh[0]), double(cfg.mesh[1]), double(cfg.mesh[2])})
+        .boolean("subbox_active", e.recip->subbox_active)
+        .arr("subbox_L", std::vector<double>{double(e.recip->subbox_L[0]), double(e.recip->subbox_L[1]), double(e.recip->subbox_L[2])})
+        .arr("subbox_P", std::vector<double>{double(e.recip->subbox_P[0]), double(e.recip->subbox_P[1]), double(e.recip->subbox_P[2])})
         .integer("refresh_every", cfg.refresh_every)
         .integer("pending_age_limit", cfg.pending_age_limit)
+        .boolean("dispersion_correction", cfg.dispersion_correction)
         .num("B", e.species_B(0))
         .num("B_ref", e.species_B_ref(0))
         .integer("n_species", nsp)
@@ -649,6 +893,8 @@ int run_command(const Config& cfg) {
         .num("scratch_final_U_pme", scratch_pme.total())
         .num("running_minus_scratch_U_pme", e.U.total() - scratch_pme.total())
         .integer("refreshes", e.recip->refreshes)
+        .integer("coalesced_eliminations", e.recip->coalesced_eliminations)
+        .integer("clash_rejected", e.n_clash_rejected)
         .integer("pgp_grid_rebuilds", e.recip->rebuilds)
         .num("wall_time_pgp_rebuild_s", e.recip->t_rebuild)
         .integer("max_pending_charges", static_cast<long long>(e.recip->max_pending))
@@ -667,7 +913,7 @@ int run_command(const Config& cfg) {
     return 0;
 }
 
-// ------------------------------------------------------------------ SACP helpers
+// ------------------------------------------------------------------ SACP & parallel pool helpers
 namespace {
 
 std::vector<double> build_b_schedule(const Config& cfg) {
@@ -711,6 +957,85 @@ double block_se(const std::vector<double>& block_means) {
     for (double x : block_means) s2 += (x - m) * (x - m);
     return std::sqrt(s2 / (static_cast<double>(nb) * static_cast<double>(nb - 1)));
 }
+
+/// Reusable lightweight fork-join thread pool for parallel B-REX epochs (zero per-epoch thread spawn overhead).
+class ParallelForPool {
+public:
+    explicit ParallelForPool(size_t n_threads) : n_workers_(n_threads > 1 ? n_threads - 1 : 0) {
+        workers_.reserve(n_workers_);
+        for (size_t i = 0; i < n_workers_; ++i) {
+            workers_.emplace_back([this]() { worker_loop(); });
+        }
+    }
+    ~ParallelForPool() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+            ++gen_;
+        }
+        cv_start_.notify_all();
+        for (auto& t : workers_) t.join();
+    }
+
+    void run(size_t count, const std::function<void(size_t)>& fn) {
+        if (n_workers_ == 0 || count <= 1) {
+            for (size_t i = 0; i < count; ++i) fn(i);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            fn_ = &fn;
+            count_ = count;
+            next_.store(0, std::memory_order_relaxed);
+            done_workers_ = 0;
+            ++gen_;
+        }
+        cv_start_.notify_all();
+        // Main thread also executes tasks.
+        execute_tasks();
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_done_.wait(lk, [this]() { return done_workers_ == n_workers_; });
+    }
+
+private:
+    void execute_tasks() {
+        const auto& fn = *fn_;
+        const size_t n = count_;
+        while (true) {
+            const size_t idx = next_.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= n) break;
+            fn(idx);
+        }
+    }
+
+    void worker_loop() {
+        size_t my_gen = 0;
+        while (true) {
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_start_.wait(lk, [this, my_gen]() { return gen_ != my_gen; });
+                my_gen = gen_;
+                if (stop_) return;
+            }
+            execute_tasks();
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (++done_workers_ == n_workers_) cv_done_.notify_one();
+            }
+        }
+    }
+
+    size_t n_workers_ = 0;
+    std::vector<std::thread> workers_;
+    std::mutex mu_;
+    std::condition_variable cv_start_, cv_done_;
+    bool stop_ = false;
+    size_t gen_ = 0;
+    size_t done_workers_ = 0;
+    size_t count_ = 0;
+    std::atomic<size_t> next_{0};
+    const std::function<void(size_t)>* fn_ = nullptr;
+};
 
 }  // namespace
 
@@ -763,14 +1088,16 @@ int sacp_command(const Config& cfg) {
     OccupancyGrid grid = make_grid_for_species(cfg, grid_sp);
     int pdb_model = 0;
 
+    // Load immutable host, mesh, templates, and cavity grids once and share across all sweeps.
+    const SharedResources shared = load_shared_resources(cfg);
+
     std::vector<Json> sweep_jsons;
-    // Keyed by rounded B_ref * 1e6 for hysteresis matching between down and up sweeps.
     std::map<long long, std::vector<std::pair<double, double>>> down_obs, up_obs;
     std::map<long long, double> key_to_bref;
 
     const auto grand_t0 = Clock::now();
     for (const auto& sw : sweeps) {
-        auto ep = load_engine(cfg, true);
+        auto ep = std::make_unique<Engine>(cfg, shared, true);
         Engine& e = *ep;
         if (sw.start_empty) e.reset_species_empty(target_sp);
         Xoshiro256 rng(sw.seed);
@@ -780,7 +1107,6 @@ int sacp_command(const Config& cfg) {
         long long global_step = 0;
         const auto sw_t0 = Clock::now();
 
-        // Optional opening load phase at sw.sched.front() before anneal windows
         Json load_json;
         if (cfg.sacp_load_steps > 0) {
             const double b_load = sw.sched.front();
@@ -965,7 +1291,6 @@ int sacp_command(const Config& cfg) {
             else up_obs[bkey].push_back({ws.mean_N, ws.se_N});
         }
 
-        // Write final positions of the last sweep if requested.
         if (&sw == &sweeps.back()) {
             for (int sp = 0; sp < e.sys.n_species(); ++sp) {
                 if (!cfg.species[sp].final_positions.empty())
@@ -978,6 +1303,9 @@ int sacp_command(const Config& cfg) {
             .integer("replicate", sw.replicate)
             .integer("seed", static_cast<long long>(sw.seed))
             .integer("refreshes", e.recip->refreshes)
+            .integer("coalesced_eliminations", e.recip->coalesced_eliminations)
+            .integer("clash_rejected", e.n_clash_rejected)
+            .boolean("subbox_active", e.recip->subbox_active)
             .integer("max_pending_charges", static_cast<long long>(e.recip->max_pending))
             .num("wall_time_s", seconds(Clock::now() - sw_t0))
             .num("wall_time_recip_pricing_s", e.t_rec)
@@ -991,7 +1319,6 @@ int sacp_command(const Config& cfg) {
     if (csv) std::fclose(csv);
     if (grid.active()) grid.write_dx(cfg.grid_dx, cfg.species[grid_sp].name);
 
-    // Hysteresis table when both down and up sweeps were executed.
     std::vector<Json> hyst_jsons;
     double max_abs_z = 0.0;
     for (const auto& kv : key_to_bref) {
@@ -1023,6 +1350,7 @@ int sacp_command(const Config& cfg) {
     out.str("protocol", "sacp")
         .str("recip_mode", cfg.recip_mode_name)
         .str("target_species", cfg.species[target_sp].name)
+        .boolean("dispersion_correction", cfg.dispersion_correction)
         .num("temperature", cfg.temperature)
         .num("kT_kJ_mol", kBoltzmann * cfg.temperature)
         .num("v_ref", cfg.v_ref)
@@ -1041,8 +1369,8 @@ int sacp_command(const Config& cfg) {
     return 0;
 }
 
-// ------------------------------------------------------------------ titration (with optional B-REX)
-int titration_command(const Config& cfg) {
+// ------------------------------------------------------------------ titration (shared host/mesh + parallel B-REX)
+TitrationResult run_titration(const Config& cfg, const SharedResources& shared) {
     const int target_sp = cfg.resolve_species_index(cfg.sacp_species);
     std::vector<double> ladder = build_b_schedule(cfg);
     require(!ladder.empty(), "titration ladder is empty");
@@ -1050,34 +1378,44 @@ int titration_command(const Config& cfg) {
     require(cfg.sacp_equil_per_window >= 0 && cfg.sacp_equil_per_window < cfg.sacp_steps_per_window,
             "sacp_equil_per_window must be in [0, sacp_steps_per_window)");
 
-    // Sort ladder descending (high B to low B) for tidy neighbor swaps.
     std::sort(ladder.begin(), ladder.end(), std::greater<double>());
     const size_t R = ladder.size();
     const double v_off = cfg.species[target_sp].volume_offset(cfg.box, cfg.v_ref);
 
-    std::vector<double> rung_B(R), rung_Bref(R);
+    TitrationResult out;
+    out.rung_B.resize(R);
+    out.rung_Bref.resize(R);
     for (size_t r = 0; r < R; ++r) {
         if (cfg.sacp_b_axis == BAxis::Ref) {
-            rung_Bref[r] = ladder[r];
-            rung_B[r] = ladder[r] + v_off;
+            out.rung_Bref[r] = ladder[r];
+            out.rung_B[r] = ladder[r] + v_off;
         } else {
-            rung_B[r] = ladder[r];
-            rung_Bref[r] = ladder[r] - v_off;
+            out.rung_B[r] = ladder[r];
+            out.rung_Bref[r] = ladder[r] - v_off;
         }
     }
 
-    // Create one replica per rung; replica_at_rung[w] = replica index currently assigned to rung w.
+    const size_t hw = std::max<size_t>(1, static_cast<size_t>(std::thread::hardware_concurrency()));
+    const size_t n_threads = (cfg.titration_threads > 0)
+                                 ? std::min<size_t>(R, static_cast<size_t>(cfg.titration_threads))
+                                 : std::min<size_t>(R, hw);
+    out.threads_used = n_threads;
+    ParallelForPool pool(n_threads);
+
+    // Construct all R replicas sharing immutable SharedHost, Mesh, and CavityGrids (in parallel!).
     std::vector<std::unique_ptr<Engine>> reps(R);
     std::vector<Xoshiro256> rngs;
     rngs.reserve(R);
     std::vector<size_t> replica_at_rung(R), rung_of_replica(R);
     for (size_t r = 0; r < R; ++r) {
-        reps[r] = load_engine(cfg, true);
-        reps[r]->set_species_B(target_sp, rung_B[r]);
         rngs.emplace_back(cfg.seed + static_cast<unsigned long long>(r) * 104729ULL);
         replica_at_rung[r] = r;
         rung_of_replica[r] = r;
     }
+    pool.run(R, [&](size_t r) {
+        reps[r] = std::make_unique<Engine>(cfg, shared, true);
+        reps[r]->set_species_B(target_sp, out.rung_B[r]);
+    });
     Xoshiro256 rex_rng(cfg.seed + 999983ULL);
 
     const long long prod_total = cfg.sacp_steps_per_window - cfg.sacp_equil_per_window;
@@ -1091,45 +1429,52 @@ int titration_command(const Config& cfg) {
     std::vector<long long> blk_cnt(R, 0);
     std::vector<long long> swap_att(R > 1 ? R - 1 : 0, 0), swap_acc(R > 1 ? R - 1 : 0, 0);
 
-    FILE* csv = nullptr;
-    if (!cfg.windows_csv.empty()) {
-        csv = std::fopen(cfg.windows_csv.c_str(), "w");
-        require(csv != nullptr, "cannot write " + cfg.windows_csv);
-        std::fprintf(csv, "window,B_ref,B,mean_N,se_N,var_N,se_B,acc_ins,acc_del,saturated\n");
-    }
-
     const auto t0 = Clock::now();
-    double u[kDrawsPerStep];
     long long rex_phase = 0;
+    long long st = 0;
 
-    for (long long st = 1; st <= cfg.sacp_steps_per_window; ++st) {
-        for (size_t r = 0; r < R; ++r) {
+    // Run independent replica epochs in parallel between exact O(R) B-REX swap barriers.
+    // Because rung_of_replica[r] is a bijection, each thread updates disjoint rung slots
+    // and produces bit-identical results for any value of titration_threads.
+    while (st < cfg.sacp_steps_per_window) {
+        const long long remaining = cfg.sacp_steps_per_window - st;
+        const long long epoch = (cfg.rex_every > 0 && R > 1) ? std::min(cfg.rex_every, remaining) : remaining;
+        const long long st_begin = st + 1;
+        const long long st_end = st + epoch;
+
+        pool.run(R, [&](size_t r) {
             Engine& e = *reps[r];
-            e.draw(rngs[r], u);
-            const Proposal P = e.propose(u);
-            const StepResult res = e.step(P);
+            Xoshiro256& rng = rngs[r];
             const size_t w = rung_of_replica[r];
-            if (res.sp == target_sp) {
-                if (res.saturated) ++sat_cnt[w];
-                if (res.accepted && res.kind == MoveKind::Insertion) ++acc_ins[w];
-                if (res.accepted && res.kind == MoveKind::Deletion) ++acc_del[w];
-            }
-            if (st > cfg.sacp_equil_per_window) {
-                ++prodN[w];
-                const double x = e.sys.n_mobile(target_sp);
-                const double d = x - meanN[w];
-                meanN[w] += d / prodN[w];
-                m2N[w] += d * (x - meanN[w]);
-                blk_sum[w] += x;
-                ++blk_cnt[w];
-                if (blk_cnt[w] == bsize && static_cast<int>(block_means[w].size()) < nb) {
-                    block_means[w].push_back(blk_sum[w] / static_cast<double>(blk_cnt[w]));
-                    blk_sum[w] = 0.0;
-                    blk_cnt[w] = 0;
+            double u[kDrawsPerStep];
+            for (long long s = st_begin; s <= st_end; ++s) {
+                e.draw(rng, u);
+                const Proposal P = e.propose(u);
+                const StepResult res = e.step(P);
+                if (res.sp == target_sp) {
+                    if (res.saturated) ++sat_cnt[w];
+                    if (res.accepted && res.kind == MoveKind::Insertion) ++acc_ins[w];
+                    if (res.accepted && res.kind == MoveKind::Deletion) ++acc_del[w];
+                }
+                if (s > cfg.sacp_equil_per_window) {
+                    ++prodN[w];
+                    const double x = e.sys.n_mobile(target_sp);
+                    const double d = x - meanN[w];
+                    meanN[w] += d / prodN[w];
+                    m2N[w] += d * (x - meanN[w]);
+                    blk_sum[w] += x;
+                    ++blk_cnt[w];
+                    if (blk_cnt[w] == bsize && static_cast<int>(block_means[w].size()) < nb) {
+                        block_means[w].push_back(blk_sum[w] / static_cast<double>(blk_cnt[w]));
+                        blk_sum[w] = 0.0;
+                        blk_cnt[w] = 0;
+                    }
                 }
             }
-        }
-        // Nearest-neighbor replica exchange in B (O(1), exact Metropolis in B*N).
+        });
+
+        st = st_end;
+
         if (cfg.rex_every > 0 && R > 1 && st % cfg.rex_every == 0) {
             const size_t start_w = static_cast<size_t>(rex_phase % 2);
             ++rex_phase;
@@ -1138,67 +1483,57 @@ int titration_command(const Config& cfg) {
                 const size_t rb = replica_at_rung[w + 1];
                 const int Na = reps[ra]->sys.n_mobile(target_sp);
                 const int Nb = reps[rb]->sys.n_mobile(target_sp);
-                const double arg = (rung_B[w] - rung_B[w + 1]) * static_cast<double>(Nb - Na);
+                const double arg = (out.rung_B[w] - out.rung_B[w + 1]) * static_cast<double>(Nb - Na);
                 ++swap_att[w];
                 if (arg >= 0.0 || rex_rng.uniform() < std::exp(arg)) {
                     ++swap_acc[w];
                     std::swap(replica_at_rung[w], replica_at_rung[w + 1]);
                     rung_of_replica[ra] = w + 1;
                     rung_of_replica[rb] = w;
-                    reps[ra]->set_species_B(target_sp, rung_B[w + 1]);
-                    reps[rb]->set_species_B(target_sp, rung_B[w]);
+                    reps[ra]->set_species_B(target_sp, out.rung_B[w + 1]);
+                    reps[rb]->set_species_B(target_sp, out.rung_B[w]);
                 }
             }
         }
     }
-    const double wall = seconds(Clock::now() - t0);
-    double max_drift_U = 0.0;
-    for (size_t r = 0; r < R; ++r) {
-        const EnergyTerms sc = reps[r]->scratch_mode();
-        max_drift_U = std::max(max_drift_U, std::fabs(reps[r]->U.total() - sc.total()));
-    }
 
-    std::vector<Json> win_jsons;
+    out.wall_s = seconds(Clock::now() - t0);
+
+    std::vector<double> drifts(R, 0.0);
+    pool.run(R, [&](size_t r) {
+        const EnergyTerms sc = reps[r]->scratch_mode();
+        drifts[r] = std::fabs(reps[r]->U.total() - sc.total());
+    });
+    for (double d : drifts) out.max_drift_U = std::max(out.max_drift_U, d);
+
+    out.mean_N = std::move(meanN);
+    out.acc_ins = std::move(acc_ins);
+    out.acc_del = std::move(acc_del);
+    out.sat_cnt = std::move(sat_cnt);
+    out.var_N.resize(R);
+    out.se_N.resize(R);
+    out.se_B.resize(R);
+
     double max_mean_N = 0.0;
     for (size_t w = 0; w < R; ++w) {
-        const double varN = prodN[w] > 0 ? m2N[w] / prodN[w] : 0.0;
-        const double seN = block_se(block_means[w]);
-        const double seB = varN > 1e-12 ? seN / varN : std::numeric_limits<double>::quiet_NaN();
-        max_mean_N = std::max(max_mean_N, meanN[w]);
-        Json wj;
-        wj.integer("window", static_cast<long long>(w))
-            .num("B_ref", rung_Bref[w])
-            .num("B", rung_B[w])
-            .num("mean_N", meanN[w])
-            .num("se_N", seN)
-            .num("var_N", varN)
-            .num("se_B", seB)
-            .integer("acc_ins", acc_ins[w])
-            .integer("acc_del", acc_del[w])
-            .integer("saturated_attempts", sat_cnt[w]);
-        win_jsons.push_back(wj);
-        if (csv) {
-            std::fprintf(csv, "%zu,%.6f,%.6f,%.8f,%.8f,%.8f,%.8f,%lld,%lld,%lld\n",
-                         w, rung_Bref[w], rung_B[w], meanN[w], seN, varN,
-                         std::isfinite(seB) ? seB : -1.0, acc_ins[w], acc_del[w], sat_cnt[w]);
-        }
+        out.var_N[w] = prodN[w] > 0 ? m2N[w] / prodN[w] : 0.0;
+        out.se_N[w] = block_se(block_means[w]);
+        out.se_B[w] = out.var_N[w] > 1e-12 ? out.se_N[w] / out.var_N[w] : std::numeric_limits<double>::quiet_NaN();
+        max_mean_N = std::max(max_mean_N, out.mean_N[w]);
     }
-    if (csv) std::fclose(csv);
 
-    // One-site Langmuir fit: <N>(B_ref) = 1 / (1 + exp(-(B_ref - B_ref_half))).
-    bool langmuir_ok = (max_mean_N <= 1.05);
-    double b_ref_half = std::numeric_limits<double>::quiet_NaN();
-    if (langmuir_ok) {
-        double best_b = rung_Bref[R / 2];
-        // Grid search then Newton-Raphson refinement minimizing sum_w (<N>_w - theta(B_w))^2.
+    out.langmuir_ok = (max_mean_N <= 1.05);
+    out.b_ref_half = std::numeric_limits<double>::quiet_NaN();
+    if (out.langmuir_ok) {
+        double best_b = out.rung_Bref[R / 2];
         double best_loss = 1e300;
-        const double lo = rung_Bref.back() - 5.0, hi = rung_Bref.front() + 5.0;
+        const double lo = out.rung_Bref.back() - 5.0, hi = out.rung_Bref.front() + 5.0;
         for (int i = 0; i <= 400; ++i) {
             const double bh = lo + (hi - lo) * i / 400.0;
             double loss = 0.0;
             for (size_t w = 0; w < R; ++w) {
-                const double th = 1.0 / (1.0 + std::exp(-(rung_Bref[w] - bh)));
-                const double e = meanN[w] - th;
+                const double th = 1.0 / (1.0 + std::exp(-(out.rung_Bref[w] - bh)));
+                const double e = out.mean_N[w] - th;
                 loss += e * e;
             }
             if (loss < best_loss) { best_loss = loss; best_b = bh; }
@@ -1206,44 +1541,85 @@ int titration_command(const Config& cfg) {
         for (int it = 0; it < 30; ++it) {
             double g = 0.0, h = 0.0;
             for (size_t w = 0; w < R; ++w) {
-                const double th = 1.0 / (1.0 + std::exp(-(rung_Bref[w] - best_b)));
+                const double th = 1.0 / (1.0 + std::exp(-(out.rung_Bref[w] - best_b)));
                 const double dth = -th * (1.0 - th);
-                const double r = th - meanN[w];
+                const double r = th - out.mean_N[w];
                 g += r * dth;
                 h += dth * dth;
             }
             if (h <= 1e-18) break;
             best_b -= g / h;
         }
-        b_ref_half = best_b;
+        out.b_ref_half = best_b;
     }
 
-    std::vector<double> swap_rates;
     for (size_t w = 0; w + 1 < R; ++w)
-        swap_rates.push_back(swap_att[w] > 0 ? static_cast<double>(swap_acc[w]) / swap_att[w] : 0.0);
+        out.swap_rates.push_back(swap_att[w] > 0 ? static_cast<double>(swap_acc[w]) / swap_att[w] : 0.0);
+
+    return out;
+}
+
+int titration_command(const Config& cfg) {
+    const int target_sp = cfg.resolve_species_index(cfg.sacp_species);
+    const SharedResources shared = load_shared_resources(cfg);
+    const TitrationResult res = run_titration(cfg, shared);
+    const size_t R = res.rung_B.size();
+    const double v_off = cfg.species[target_sp].volume_offset(cfg.box, cfg.v_ref);
+
+    FILE* csv = nullptr;
+    if (!cfg.windows_csv.empty()) {
+        csv = std::fopen(cfg.windows_csv.c_str(), "w");
+        require(csv != nullptr, "cannot write " + cfg.windows_csv);
+        std::fprintf(csv, "window,B_ref,B,mean_N,se_N,var_N,se_B,acc_ins,acc_del,saturated\n");
+    }
+
+    std::vector<Json> win_jsons;
+    for (size_t w = 0; w < R; ++w) {
+        Json wj;
+        wj.integer("window", static_cast<long long>(w))
+            .num("B_ref", res.rung_Bref[w])
+            .num("B", res.rung_B[w])
+            .num("mean_N", res.mean_N[w])
+            .num("se_N", res.se_N[w])
+            .num("var_N", res.var_N[w])
+            .num("se_B", res.se_B[w])
+            .integer("acc_ins", res.acc_ins[w])
+            .integer("acc_del", res.acc_del[w])
+            .integer("saturated_attempts", res.sat_cnt[w]);
+        win_jsons.push_back(wj);
+        if (csv) {
+            std::fprintf(csv, "%zu,%.6f,%.6f,%.8f,%.8f,%.8f,%.8f,%lld,%lld,%lld\n",
+                         w, res.rung_Bref[w], res.rung_B[w], res.mean_N[w], res.se_N[w], res.var_N[w],
+                         std::isfinite(res.se_B[w]) ? res.se_B[w] : -1.0,
+                         res.acc_ins[w], res.acc_del[w], res.sat_cnt[w]);
+        }
+    }
+    if (csv) std::fclose(csv);
 
     const double kT = kBoltzmann * cfg.temperature;
     Json fit;
-    fit.boolean("single_site_valid", langmuir_ok)
-        .num("B_ref_half", b_ref_half)
-        .num("B_adams_half", b_ref_half + v_off)
-        .num("dG_gas_to_site_kJ_mol", langmuir_ok ? kT * b_ref_half : std::numeric_limits<double>::quiet_NaN());
+    fit.boolean("single_site_valid", res.langmuir_ok)
+        .num("B_ref_half", res.b_ref_half)
+        .num("B_adams_half", res.b_ref_half + v_off)
+        .num("dG_gas_to_site_kJ_mol", res.langmuir_ok ? kT * res.b_ref_half : std::numeric_limits<double>::quiet_NaN());
 
     Json out;
     out.str("protocol", "titration")
         .str("recip_mode", cfg.recip_mode_name)
         .str("target_species", cfg.species[target_sp].name)
+        .boolean("dispersion_correction", cfg.dispersion_correction)
         .num("temperature", cfg.temperature)
         .num("kT_kJ_mol", kT)
         .num("v_ref", cfg.v_ref)
         .num("region_volume_nm3", cfg.species[target_sp].region_volume(cfg.box))
         .num("volume_offset_ln_V_Vref", v_off)
         .integer("n_windows", static_cast<long long>(R))
+        .integer("titration_threads", static_cast<long long>(res.threads_used))
         .integer("rex_every", cfg.rex_every)
-        .arr("rex_swap_acceptance", swap_rates)
+        .arr("rex_swap_acceptance", res.swap_rates)
         .obj("langmuir_fit", fit)
-        .num("max_running_minus_scratch_U", max_drift_U)
-        .num("wall_time_s", wall)
+        .num("max_running_minus_scratch_U", res.max_drift_U)
+        .num("wall_time_s", res.wall_s)
         .arr("windows", win_jsons);
 
     const std::string s = out.dump();

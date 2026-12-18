@@ -1,9 +1,11 @@
-// system.cpp: multi-species I/O, per-species cell lists, exact 1-4/1-5+ intramolecular terms,
-// exact Ewald background term, host interactions, and PDB trajectory export.
+// system.cpp: multi-species I/O, CSR SharedHost, per-species cell lists, exact 1-4/1-5+
+// intramolecular terms, exact Ewald background term, exact OpenMM isotropic LJ dispersion
+// correction, early-return overlap/clash rejection, and PDB trajectory export.
 #include "system.hpp"
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <fstream>
 #include <set>
 #include <sstream>
@@ -11,6 +13,37 @@
 namespace dupme {
 
 namespace {
+constexpr double kBinom6[7] = {1.0, 6.0, 15.0, 20.0, 15.0, 6.0, 1.0};
+constexpr double kBinom12[13] = {1.0, 12.0, 66.0, 220.0, 495.0, 792.0, 924.0, 792.0, 495.0, 220.0, 66.0, 12.0, 1.0};
+
+double disp_pair_sum(const std::array<double, 13>& A, const std::array<double, 13>& B, double cutoff) {
+    const double rc3 = cutoff * cutoff * cutoff;
+    const double rc9 = rc3 * rc3 * rc3;
+    double s6 = 0.0;
+    for (int m = 0; m <= 6; ++m) s6 += kBinom6[m] * A[m] * B[6 - m];
+    double s12 = 0.0;
+    for (int m = 0; m <= 12; ++m) s12 += kBinom12[m] * A[m] * B[12 - m];
+    const double c6 = (4.0 / 64.0) * s6;
+    const double c12 = (4.0 / 4096.0) * s12;
+    return c12 / (9.0 * rc9) - c6 / (3.0 * rc3);
+}
+
+void accumulate_disp_site(double sig, double eps, double cutoff, std::array<double, 13>& moments, double& diag_sum) {
+    if (eps <= 0.0) return;
+    const double se = std::sqrt(eps);
+    double p = 1.0;
+    for (int m = 0; m <= 12; ++m) {
+        moments[m] += se * p;
+        p *= sig;
+    }
+    const double s2 = sig * sig;
+    const double s6 = s2 * s2 * s2;
+    const double s12 = s6 * s6;
+    const double rc3 = cutoff * cutoff * cutoff;
+    const double rc9 = rc3 * rc3 * rc3;
+    diag_sum += 4.0 * eps * (s12 / (9.0 * rc9) - s6 / (3.0 * rc3));
+}
+
 std::string guess_element(const std::string& atom_name) {
     std::string letters;
     for (char c : atom_name) {
@@ -59,6 +92,17 @@ void MolTemplate::finalize() {
         require(ex.i >= 0 && ex.j < n() && ex.i < ex.j, "invalid exception indices in template " + name);
         require(ex.sigma >= 0.0 && ex.eps >= 0.0, "exception sigma and epsilon must be >= 0 in " + name);
     }
+}
+
+double MolTemplate::max_site_radius(PivotMode pivot) const {
+    if (sites.empty()) return 0.0;
+    const Vec3 anchor = (pivot == PivotMode::COM) ? local_com : sites[0].local;
+    double r2max = 0.0;
+    for (const auto& s : sites) {
+        const Vec3 d = s.local - anchor;
+        r2max = std::max(r2max, dot(d, d));
+    }
+    return std::sqrt(r2max);
 }
 
 double MolTemplate::auto_gas_energy() const {
@@ -134,7 +178,6 @@ MolTemplate read_template(const std::string& path, const std::string& fallback_n
             if (!intra_mode_set) t.exclude_all_intra = false;
             continue;
         }
-        // Standard site line: x y z q sigma epsilon [atom_name] [element]
         SiteType s;
         try {
             s.local.x = std::stod(tok);
@@ -208,6 +251,116 @@ void write_positions(const std::string& path, const std::vector<Vec3>& pos) {
     std::ofstream out(path);
     require(static_cast<bool>(out), "cannot write " + path);
     for (const auto& p : pos) out << fmt17(p.x) << ' ' << fmt17(p.y) << ' ' << fmt17(p.z) << '\n';
+}
+
+// ---------------------------------------------------------------- SharedHost (CSR)
+int SharedHost::cell_of(Vec3 p) const {
+    int c[3];
+    for (int a = 0; a < 3; ++a) {
+        double t = p[a] * box.invL[a];
+        t -= std::floor(t);
+        c[a] = std::min(nc[a] - 1, static_cast<int>(t * nc[a]));
+    }
+    return (c[0] * nc[1] + c[1]) * nc[2] + c[2];
+}
+
+bool SharedHost::any_lj_within(Vec3 p, double r_cut) const {
+    if (atoms.empty() || r_cut <= 0.0) return false;
+    require(r_cut <= cutoff, "SharedHost::any_lj_within: r_cut must be <= cutoff");
+    const double r2cut = r_cut * r_cut;
+    const int c0 = cell_of(p);
+    const int nb_beg = nbr_off[c0], nb_end = nbr_off[c0 + 1];
+    for (int ni = nb_beg; ni < nb_end; ++ni) {
+        const int c = nbr_cells[ni];
+        const int a_beg = cell_off[c], a_end = cell_off[c + 1];
+        for (int idx = a_beg; idx < a_end; ++idx) {
+            const auto& ha = atoms[idx];
+            if (ha.seps == 0.0) continue;
+            const Vec3 d = box.minimg({p.x - ha.x, p.y - ha.y, p.z - ha.z});
+            if (dot(d, d) < r2cut) return true;
+        }
+    }
+    return false;
+}
+
+std::shared_ptr<const SharedHost> SharedHost::build(const Box& box, double cutoff, double alpha,
+                                                    const std::vector<HostSite>& host) {
+    auto sh = std::make_shared<SharedHost>();
+    sh->box = box;
+    sh->cutoff = cutoff;
+    sh->alpha = alpha;
+    for (int a = 0; a < 3; ++a) sh->nc[a] = std::max(1, static_cast<int>(std::floor(box.L[a] / cutoff)));
+    const int n_cells = sh->nc[0] * sh->nc[1] * sh->nc[2];
+
+    sh->meta = host;
+    const size_t nh = host.size();
+    sh->pos.reserve(nh);
+    sh->q.reserve(nh);
+    sh->hsig.reserve(nh);
+    sh->seps.reserve(nh);
+
+    std::vector<int> counts(n_cells, 0);
+    std::vector<int> hcell(nh);
+    double qsum = 0.0, q2 = 0.0, diag_sum = 0.0;
+    sh->moments.fill(0.0);
+
+    for (size_t i = 0; i < nh; ++i) {
+        const auto& h = host[i];
+        sh->pos.push_back(h.r);
+        sh->q.push_back(h.q);
+        sh->hsig.push_back(0.5 * h.sigma);
+        sh->seps.push_back(2.0 * std::sqrt(h.eps));
+        qsum += h.q;
+        q2 += h.q * h.q;
+        accumulate_disp_site(h.sigma, h.eps, cutoff, sh->moments, diag_sum);
+        const int c = sh->cell_of(h.r);
+        hcell[i] = c;
+        ++counts[c];
+    }
+    sh->net_q = qsum;
+    sh->self_e = -kCoulomb * alpha / std::sqrt(kPi) * q2;
+    sh->disp_S_host = 0.5 * (disp_pair_sum(sh->moments, sh->moments, cutoff) + diag_sum);
+    if (nh > 0) {
+        sh->disp_host_only =
+            (4.0 * kPi / box.volume()) * (static_cast<double>(nh) / static_cast<double>(nh + 1)) * sh->disp_S_host;
+    }
+
+    // Build contiguous CSR cell offsets and scatter atoms into cell-sorted compact array.
+    sh->cell_off.assign(n_cells + 1, 0);
+    for (int c = 0; c < n_cells; ++c) sh->cell_off[c + 1] = sh->cell_off[c] + counts[c];
+    std::vector<int> cursor = sh->cell_off;
+    sh->atoms.resize(nh);
+    for (size_t i = 0; i < nh; ++i) {
+        const int dst = cursor[hcell[i]]++;
+        sh->atoms[dst] = CompactHostAtom{sh->pos[i].x, sh->pos[i].y, sh->pos[i].z,
+                                         sh->q[i], sh->hsig[i], sh->seps[i]};
+    }
+
+    // Build flat contiguous CSR neighbor cell list.
+    sh->nbr_off.assign(n_cells + 1, 0);
+    sh->nbr_cells.reserve(static_cast<size_t>(n_cells) * 27);
+    for (int cx = 0; cx < sh->nc[0]; ++cx) {
+        for (int cy = 0; cy < sh->nc[1]; ++cy) {
+            for (int cz = 0; cz < sh->nc[2]; ++cz) {
+                const int cid = (cx * sh->nc[1] + cy) * sh->nc[2] + cz;
+                sh->nbr_off[cid] = static_cast<int>(sh->nbr_cells.size());
+                std::set<int> uniq;
+                for (int dx = -1; dx <= 1; ++dx)
+                    for (int dy = -1; dy <= 1; ++dy)
+                        for (int dz = -1; dz <= 1; ++dz) {
+                            const int x = ((cx + dx) % sh->nc[0] + sh->nc[0]) % sh->nc[0];
+                            const int y = ((cy + dy) % sh->nc[1] + sh->nc[1]) % sh->nc[1];
+                            const int z = ((cz + dz) % sh->nc[2] + sh->nc[2]) % sh->nc[2];
+                            const int nid = (x * sh->nc[1] + y) * sh->nc[2] + z;
+                            // Skip empty cells in the static host CSR neighbor list!
+                            if (sh->cell_off[nid + 1] > sh->cell_off[nid]) uniq.insert(nid);
+                        }
+                sh->nbr_cells.insert(sh->nbr_cells.end(), uniq.begin(), uniq.end());
+            }
+        }
+    }
+    sh->nbr_off[n_cells] = static_cast<int>(sh->nbr_cells.size());
+    return sh;
 }
 
 // ---------------------------------------------------------------- cell list
@@ -289,12 +442,13 @@ void CellList::move(int site, Vec3 p) {
 System::System(const Box& box, std::vector<MolTemplate> templates,
                std::vector<std::vector<Vec3>> initial_positions,
                const std::vector<SpeciesConfig>& sp_cfg,
-               double cutoff, double alpha)
+               double cutoff, double alpha, bool dispersion_correction)
     : box_(box),
       cutoff_(cutoff),
       cutoff2_(cutoff * cutoff),
       alpha_(alpha),
-      bg_coeff_(-kCoulomb * kPi / (2.0 * alpha * alpha * box.volume())) {
+      bg_coeff_(-kCoulomb * kPi / (2.0 * alpha * alpha * box.volume())),
+      dispersion_correction_(dispersion_correction) {
     require(!templates.empty(), "System requires at least one species");
     require(templates.size() == initial_positions.size() && templates.size() == sp_cfg.size(),
             "System: species vector size mismatch");
@@ -316,11 +470,14 @@ System::System(const Box& box, std::vector<MolTemplate> templates,
         S.nmol = static_cast<int>(S.pos.size() / static_cast<size_t>(S.ns));
         S.pivot = sp_cfg[s].pivot;
         double q2 = 0.0;
+        S.disp_moments.fill(0.0);
+        S.disp_diag = 0.0;
         for (const auto& st : S.tmpl.sites) {
             q2 += st.q * st.q;
             S.kq.push_back(kCoulomb * st.q);
             S.hsig.push_back(0.5 * st.sigma);
             S.seps.push_back(2.0 * std::sqrt(st.eps));
+            accumulate_disp_site(st.sigma, st.eps, cutoff_, S.disp_moments, S.disp_diag);
         }
         S.self_mol = -kCoulomb * alpha_ / std::sqrt(kPi) * q2;
         S.gas_ref = sp_cfg[s].gas_ref_auto ? S.tmpl.auto_gas_energy() : sp_cfg[s].gas_reference;
@@ -335,8 +492,9 @@ System::System(const Box& box, std::vector<MolTemplate> templates,
         rebuild_cells(s);
     }
 
-    // Build all cross-species Lorentz-Berthelot pair tables.
+    // Build all cross-species Lorentz-Berthelot pair tables and molecule-molecule dispersion tables.
     cross_.resize(static_cast<size_t>(nsp) * nsp);
+    disp_sp_sp_.assign(static_cast<size_t>(nsp) * nsp, 0.0);
     for (int sa = 0; sa < nsp; ++sa) {
         for (int sb = 0; sb < nsp; ++sb) {
             auto& T = cross_[static_cast<size_t>(sa) * nsp + sb];
@@ -357,27 +515,81 @@ System::System(const Box& box, std::vector<MolTemplate> templates,
                     T.eps4[idx] = 4.0 * std::sqrt(a.eps * b.eps);
                 }
             }
+            disp_sp_sp_[static_cast<size_t>(sa) * nsp + sb] =
+                disp_pair_sum(sp_[sa].disp_moments, sp_[sb].disp_moments, cutoff_);
         }
     }
 }
 
-void System::set_host(const std::vector<HostSite>& host) {
-    require(host_pos_.empty(), "set_host: the host is already set");
-    host_meta_ = host;
-    host_cells_.setup(box_, cutoff_, host.size());
-    double qsum = 0.0, q2 = 0.0;
-    for (const auto& h : host) {
-        host_cells_.add(static_cast<int>(host_pos_.size()), h.r);
-        host_pos_.push_back(h.r);
-        host_q_.push_back(h.q);
-        host_hsig_.push_back(0.5 * h.sigma);
-        host_seps_.push_back(2.0 * std::sqrt(h.eps));
-        qsum += h.q;
-        q2 += h.q * h.q;
+void System::update_species_host_disp() {
+    for (auto& S : sp_) {
+        S.disp_vs_host = host_ ? disp_pair_sum(S.disp_moments, host_->moments, cutoff_) : 0.0;
     }
-    host_net_q_ = qsum;
-    host_self_ = -kCoulomb * alpha_ / std::sqrt(kPi) * q2;
-    total_q_ += host_net_q_;
+}
+
+void System::set_host(const std::vector<HostSite>& host) {
+    require(!host_, "set_host: the host is already set");
+    if (host.empty()) return;
+    set_shared_host(SharedHost::build(box_, cutoff_, alpha_, host));
+}
+
+void System::set_shared_host(std::shared_ptr<const SharedHost> shared) {
+    require(!host_, "set_shared_host: the host is already set");
+    if (!shared || shared->pos.empty()) return;
+    host_ = std::move(shared);
+    total_q_ += host_->net_q;
+    update_species_host_disp();
+}
+
+const std::vector<Vec3>& System::host_positions() const {
+    static const std::vector<Vec3> empty;
+    return host_ ? host_->pos : empty;
+}
+
+const std::vector<double>& System::host_charges() const {
+    static const std::vector<double> empty;
+    return host_ ? host_->q : empty;
+}
+
+const std::vector<HostSite>& System::host_meta() const {
+    static const std::vector<HostSite> empty;
+    return host_ ? host_->meta : empty;
+}
+
+double System::disp_energy_for_delta(int sp_delta, int dn) const {
+    if (!dispersion_correction_) return 0.0;
+    const int nsp = n_species();
+    long long n_tot = host_ ? static_cast<long long>(host_->pos.size()) : 0;
+    double S = host_ ? host_->disp_S_host : 0.0;
+
+    for (int sa = 0; sa < nsp; ++sa) {
+        const long long na = sp_[sa].nmol + (sa == sp_delta ? dn : 0);
+        if (na == 0) continue;
+        const double dna = static_cast<double>(na);
+        n_tot += na * sp_[sa].ns;
+        S += dna * (sp_[sa].disp_vs_host + 0.5 * sp_[sa].disp_diag);
+        S += 0.5 * dna * dna * disp_sp_sp_[static_cast<size_t>(sa) * nsp + sa];
+        for (int sb = sa + 1; sb < nsp; ++sb) {
+            const long long nb = sp_[sb].nmol + (sb == sp_delta ? dn : 0);
+            if (nb == 0) continue;
+            S += dna * static_cast<double>(nb) * disp_sp_sp_[static_cast<size_t>(sa) * nsp + sb];
+        }
+    }
+    const double u_full =
+        (n_tot > 0)
+            ? (4.0 * kPi / box_.volume()) * (static_cast<double>(n_tot) / static_cast<double>(n_tot + 1)) * S
+            : 0.0;
+    const double u_host = host_ ? host_->disp_host_only : 0.0;
+    return u_full - u_host;
+}
+
+double System::disp_energy() const {
+    return disp_energy_for_delta(-1, 0);
+}
+
+double System::delta_disp(int sp, int dn) const {
+    if (!dispersion_correction_ || dn == 0) return 0.0;
+    return disp_energy_for_delta(sp, dn) - disp_energy_for_delta(-1, 0);
 }
 
 void System::rebuild_cells(int sp) {
@@ -406,39 +618,63 @@ Vec3 System::pose_origin(int sp, const Vec3* pose) const {
     return (1.0 / static_cast<double>(ns)) * sum;
 }
 
-PairSums System::pose_vs_rest(int sp, const Vec3* pose, int exclude_mol) const {
-    PairSums out = pose_vs_molecules(sp, pose, exclude_mol);
-    if (!host_pos_.empty()) {
-        const PairSums h = pose_vs_host(sp, pose);
-        out.lj += h.lj;
-        out.real += h.real;
-        out.overlap = out.overlap || h.overlap;
+PairSums System::pose_vs_rest(int sp, const Vec3* pose, int exclude_mol, double clash_lj_limit) const {
+    PairSums out;
+    if (host_) {
+        out = pose_vs_host(sp, pose, clash_lj_limit);
+        if (out.overlap) return out;
     }
+    const double rem_limit = (clash_lj_limit > 0.0) ? std::max(1.0, clash_lj_limit - out.lj) : 0.0;
+    const PairSums m = pose_vs_molecules(sp, pose, exclude_mol, rem_limit);
+    out.lj += m.lj;
+    out.real += m.real;
+    out.overlap = out.overlap || m.overlap;
     return out;
 }
 
-PairSums System::pose_vs_host(int sp, const Vec3* pose) const {
+PairSums System::pose_vs_host(int sp, const Vec3* pose, double clash_lj_limit) const {
     PairSums out;
-    if (host_pos_.empty()) return out;
+    if (!host_) return out;
+    const SharedHost& H = *host_;
     const auto& S = sp_[sp];
     const double ov2 = kOverlapDistance * kOverlapDistance;
+    const CompactHostAtom* atoms = H.atoms.data();
+    const int* cell_off = H.cell_off.data();
+    const int* nbr_off = H.nbr_off.data();
+    const int* nbr_cells = H.nbr_cells.data();
+
     for (int a = 0; a < S.ns; ++a) {
         const Vec3 pa = pose[a];
         const double kq = S.kq[a], hs = S.hsig[a], se = S.seps[a];
-        for (int c : host_cells_.neighbours(host_cells_.cell_of(pa))) {
-            for (int h : host_cells_.members(c)) {
-                const Vec3 d = box_.minimg(pa - host_pos_[h]);
+        const int c0 = H.cell_of(pa);
+        const int nb_beg = nbr_off[c0], nb_end = nbr_off[c0 + 1];
+        for (int ni = nb_beg; ni < nb_end; ++ni) {
+            const int c = nbr_cells[ni];
+            const int a_beg = cell_off[c], a_end = cell_off[c + 1];
+            for (int idx = a_beg; idx < a_end; ++idx) {
+                const CompactHostAtom& ha = atoms[idx];
+                const Vec3 d = box_.minimg({pa.x - ha.x, pa.y - ha.y, pa.z - ha.z});
                 const double r2 = dot(d, d);
-                if (r2 < ov2) out.overlap = true;
+                if (r2 < ov2) {
+                    out.overlap = true;
+                    return out;
+                }
                 if (r2 >= cutoff2_) continue;
-                const double r = std::sqrt(r2);
-                if (host_q_[h] != 0.0 && kq != 0.0) out.real += kq * host_q_[h] * std::erfc(alpha_ * r) / r;
-                const double e4 = se * host_seps_[h];
+                const double e4 = se * ha.seps;
                 if (e4 != 0.0) {
-                    const double sig = hs + host_hsig_[h];
+                    const double sig = hs + ha.hsig;
                     const double x = sig * sig / r2;
                     const double x3 = x * x * x;
-                    out.lj += e4 * (x3 * x3 - x3);
+                    const double ulj = e4 * (x3 * x3 - x3);
+                    out.lj += ulj;
+                    if (clash_lj_limit > 0.0 && (ulj > clash_lj_limit || out.lj > clash_lj_limit)) {
+                        out.overlap = true;
+                        return out;
+                    }
+                }
+                if (ha.q != 0.0 && kq != 0.0) {
+                    const double r = std::sqrt(r2);
+                    out.real += kq * ha.q * std::erfc(alpha_ * r) / r;
                 }
             }
         }
@@ -446,7 +682,7 @@ PairSums System::pose_vs_host(int sp, const Vec3* pose) const {
     return out;
 }
 
-PairSums System::pose_vs_molecules(int sp, const Vec3* pose, int exclude_mol) const {
+PairSums System::pose_vs_molecules(int sp, const Vec3* pose, int exclude_mol, double clash_lj_limit) const {
     PairSums out;
     const int nsa = sp_[sp].ns;
     const double ov2 = kOverlapDistance * kOverlapDistance;
@@ -469,15 +705,25 @@ PairSums System::pose_vs_molecules(int sp, const Vec3* pose, int exclude_mol) co
                     if (same_sp && mb == exclude_mol) continue;
                     const Vec3 d = box_.minimg(pa - S2.pos[b]);
                     const double r2 = dot(d, d);
-                    if (r2 < ov2) out.overlap = true;
+                    if (r2 < ov2) {
+                        out.overlap = true;
+                        return out;
+                    }
                     if (r2 >= cutoff2_) continue;
                     const int sb = b - mb * nsb;
-                    const double r = std::sqrt(r2);
-                    if (qq[sb] != 0.0) out.real += qq[sb] * std::erfc(alpha_ * r) / r;
                     if (e4[sb] != 0.0) {
                         const double x = s2[sb] / r2;
                         const double x3 = x * x * x;
-                        out.lj += e4[sb] * (x3 * x3 - x3);
+                        const double ulj = e4[sb] * (x3 * x3 - x3);
+                        out.lj += ulj;
+                        if (clash_lj_limit > 0.0 && (ulj > clash_lj_limit || out.lj > clash_lj_limit)) {
+                            out.overlap = true;
+                            return out;
+                        }
+                    }
+                    if (qq[sb] != 0.0) {
+                        const double r = std::sqrt(r2);
+                        out.real += qq[sb] * std::erfc(alpha_ * r) / r;
                     }
                 }
             }
@@ -559,7 +805,6 @@ IntraTerms System::intra_terms(int sp, const Vec3* pose) const {
                     out.e14 += 4.0 * ex.eps * (x3 * x3 - x3);
                 }
             } else {
-                // Normal 1-5+ nonbonded intramolecular pair (matches OpenMM cutoff convention).
                 if (r2 < cutoff2_) {
                     if (qq[j] != 0.0) out.intra_nb += qq[j] * std::erfc(alpha_ * r) / r;
                     if (e4[j] != 0.0) {
@@ -636,7 +881,8 @@ EnergyTerms System::terms_cells() const {
         }
         t.self += S.self_mol * S.nmol;
     }
-    t.host_self = host_self_;
+    t.disp = disp_energy();
+    t.host_self = host_self_energy();
     t.bg = bg_energy();
     return t;
 }
@@ -644,7 +890,6 @@ EnergyTerms System::terms_cells() const {
 EnergyTerms System::terms_brute() const {
     EnergyTerms t;
     const int nsp = n_species();
-    // Intermolecular mobile-mobile pairs (all species pairs)
     for (int sa = 0; sa < nsp; ++sa) {
         const auto& Sa = sp_[sa];
         for (int sb = sa; sb < nsp; ++sb) {
@@ -676,25 +921,28 @@ EnergyTerms System::terms_brute() const {
             }
         }
     }
-    // Mobile-host pairs & intramolecular terms
+    const auto& hpos = host_positions();
+    const auto& hq = host_charges();
     for (int sp = 0; sp < nsp; ++sp) {
         const auto& S = sp_[sp];
         for (int m = 0; m < S.nmol; ++m) {
             const Vec3* p = pose(sp, m);
-            for (int i = 0; i < S.ns; ++i) {
-                for (size_t h = 0; h < host_pos_.size(); ++h) {
-                    const Vec3 d = box_.minimg(p[i] - host_pos_[h]);
-                    const double r2 = dot(d, d);
-                    if (r2 >= cutoff2_) continue;
-                    const double r = std::sqrt(r2);
-                    if (host_q_[h] != 0.0 && S.kq[i] != 0.0)
-                        t.real += S.kq[i] * host_q_[h] * std::erfc(alpha_ * r) / r;
-                    const double e4 = S.seps[i] * host_seps_[h];
-                    if (e4 != 0.0) {
-                        const double sig = S.hsig[i] + host_hsig_[h];
-                        const double x = sig * sig / r2;
-                        const double x3 = x * x * x;
-                        t.lj += e4 * (x3 * x3 - x3);
+            if (host_) {
+                for (int i = 0; i < S.ns; ++i) {
+                    for (size_t h = 0; h < hpos.size(); ++h) {
+                        const Vec3 d = box_.minimg(p[i] - hpos[h]);
+                        const double r2 = dot(d, d);
+                        if (r2 >= cutoff2_) continue;
+                        const double r = std::sqrt(r2);
+                        if (hq[h] != 0.0 && S.kq[i] != 0.0)
+                            t.real += S.kq[i] * hq[h] * std::erfc(alpha_ * r) / r;
+                        const double e4 = S.seps[i] * host_->seps[h];
+                        if (e4 != 0.0) {
+                            const double sig = S.hsig[i] + host_->hsig[h];
+                            const double x = sig * sig / r2;
+                            const double x3 = x * x * x;
+                            t.lj += e4 * (x3 * x3 - x3);
+                        }
                     }
                 }
             }
@@ -705,7 +953,8 @@ EnergyTerms System::terms_brute() const {
         }
         t.self += S.self_mol * S.nmol;
     }
-    t.host_self = host_self_;
+    t.disp = disp_energy();
+    t.host_self = host_self_energy();
     t.bg = bg_energy();
     return t;
 }
@@ -717,8 +966,8 @@ void System::write_pdb_model(FILE* fp, int model_idx, const std::string& remark,
     std::fprintf(fp, "CRYST1%9.3f%9.3f%9.3f%7.2f%7.2f%7.2f P 1           1\n",
                  box_.L.x * 10.0, box_.L.y * 10.0, box_.L.z * 10.0, 90.0, 90.0, 90.0);
     int serial = 0;
-    if (include_host) {
-        for (const auto& h : host_meta_) {
+    if (include_host && host_) {
+        for (const auto& h : host_->meta) {
             ++serial;
             const std::string an = pad_atom_name(h.atom_name);
             const std::string rn = pad_res_name(h.res_name);

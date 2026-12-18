@@ -14,7 +14,7 @@ SRCS=(
   "$HERE/src/selftest.cpp"
   "$HERE/src/bench.cpp"
 )
-FLAGS=(-std=c++17 -O3 -DNDEBUG -Wall -Wextra -fno-fast-math
+FLAGS=(-std=c++17 -O3 -DNDEBUG -Wall -Wextra -fno-fast-math -pthread
        -DPOCKETFFT_NO_MULTITHREADING -DPOCKETFFT_CACHE_SIZE=16
        -I"$HERE/src" -isystem "$HERE/third_party/pocketfft")
 

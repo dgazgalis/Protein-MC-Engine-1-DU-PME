@@ -12,7 +12,9 @@ It builds on [MC-Engine-1-DU-PME](https://github.com/dgazgalis/MC-Engine-1-DU-PM
 - **Multiple mobile species:** Define one or more `[species NAME]` blocks (e.g. fragment + water). Single-species configs from `MC-Engine-1-DU-PME` still work as-is.
 - **Charged hosts and fragments:** Allows non-neutral hosts (protein + ATP⁴⁻ + Mg²⁺) and charged probes (e.g. protonated amines). Includes OpenMM's neutralizing background term, $U_{\text{bg}} = -\frac{k_e \pi}{2 \alpha^2 V} Q_{\text{tot}}^2$.
 - **Polyatomic fragments:** Supports OpenMM 1-2/1-3 exclusions, 1-4 scaled Coulomb/LJ exceptions, and 1-5+ nonbonded pairs (`intra_mode = exceptions`). Rotations pivot around the geometric center (`pivot = com`), and `gas_reference = auto` subtracts the vacuum intramolecular energy so $B_{\text{ref}} = 0$ is a 1 M ideal gas.
-- **SACP and $B$-titration:** `sacp` runs an optional load phase followed by down/up sweeps with block errors, PDB frames, and OpenDX occupancy grids. `titration` runs fixed $B$ ladders with optional $B$-replica exchange and a one-site Langmuir fit.
+- **Exact TE2 reciprocal & host-pocket speedups:** Automatically uses exact $(2L)^3$ `ToeplitzSubBox` refreshes for localized spherical pockets, multi-species `PendingBuffer` coalescing, `PatchToeplitz` contractions for large molecules/batches, a contiguous CSR static host neighbor grid, early steric-clash short-circuiting before reciprocal pricing, and exact fixed-host cavity-biased insertion sampling (`cavity_bias = 1`).
+- **SACP and parallel $B$-titration:** `sacp` runs an optional load phase followed by down/up sweeps with block errors, PDB frames, and OpenDX occupancy grids. `titration` runs fixed $B$ ladders with optional $B$-replica exchange, a one-site Langmuir fit, shared read-only host/mesh/cavity structures across replicas, and multi-threaded replica epochs (`titration_threads`, bit-identical to serial execution).
+- **Optional OpenMM dispersion tail correction:** Exact analytical isotropic LJ dispersion tail correction (`dispersion_correction = 1`) matching OpenMM's `useDispersionCorrection = True` to `< 1e-9 kJ/mol`, automatically enabled by `dupme-prep --with-water`.
 - **Python prep and analysis:** `dupme-prep` builds inputs from PDB/SMILES/OpenMM XML, `dupme-oracle` checks energies against OpenMM Reference, and `dupme-analyze` clusters poses into ranked binding sites with a PyMOL script.
 
 ## Install
@@ -81,7 +83,7 @@ dupme-prep --pdb complex.pdb --atp-xml ATP.xml --fragment frag.pdb --fragment-xm
 # Fragment from SMILES or SDF/MOL2 (RDKit MMFF94/MOL2 charges + GAFF-2.11 LJ):
 dupme-prep --pdb complex.pdb --smiles "C[NH3+]" --fragment-name MAM --outdir runs/mam --verify-openmm
 
-# Fragment + TIP3P water co-solvent:
+# Fragment + TIP3P water co-solvent (auto-enables OpenMM LJ dispersion_correction = 1):
 dupme-prep --pdb complex.pdb --fragment-template fixtures/2ap.template --with-water --water-b-ref -9.95 --outdir runs/hyd --verify-openmm
 
 # Pre-built OpenMM System XML + PDB:
@@ -109,15 +111,15 @@ This clusters fragment poses across windows, fits Langmuir $B_{\text{ref},1/2}$ 
 
 ## Energy & Adams $B$ Conventions
 
-Units are `nm`, `kJ/mol`, `K`, and elementary charge `e`, matching OpenMM `NonbondedForce` PME with plain cutoff, no switching function, no dispersion correction, and Lorentz–Berthelot LJ combining rules:
+Units are `nm`, `kJ/mol`, `K`, and elementary charge `e`, matching OpenMM `NonbondedForce` PME with plain cutoff, no switching function, Lorentz–Berthelot LJ combining rules, and optional analytical isotropic LJ dispersion correction (`dispersion_correction = 1`, enabled automatically by `dupme-prep --with-water`, disabled by default for dry vacuum SACP):
 
-$$U_{\text{total}} = U_{\text{LJ}} + U_{\text{real}} + U_{\text{excl}} + U_{14} + U_{\text{intra,nb}} + U_{\text{self}} + U_{\text{host,self}} + U_{\text{bg}} + U_{\text{rec}}$$
+$$U_{\text{total}} = U_{\text{LJ}} + U_{\text{disp}} + U_{\text{real}} + U_{\text{excl}} + U_{14} + U_{\text{intra,nb}} + U_{\text{self}} + U_{\text{host,self}} + U_{\text{bg}} + U_{\text{rec}}$$
 
 On the 1 M standard-state reservoir axis ($V_{\text{ref}} = 1.6605390666\;\text{nm}^3$),
 
 $$B = B_{\text{ref}} + \ln\!\left(\frac{V_{\text{region}}}{V_{\text{ref}}}\right).$$
 
-With `gas_reference = auto`, the isolated molecule's vacuum intramolecular energy (1-4 + 1-5+ pairs) is subtracted on insertion and added on deletion so $B_{\text{ref}} = 0$ is a 1 M ideal gas. `dupme-gcmc energy` prints the unshifted OpenMM `NonbondedForce` energy (`U_openmm_direct`, `U_openmm_recip`, `U_total`).
+GCMC insertion and deletion acceptance includes the exact proposal-weight Hastings ratio ($w_{\text{del}} / w_{\text{ins}}$ on insertion, $w_{\text{ins}} / w_{\text{del}}$ on deletion; one-sided `w_ins` or `w_del` is rejected at config load) and, when `cavity_bias = 1` with a non-empty host, the exact voxel-weight Hastings correction. With `gas_reference = auto`, the isolated molecule's vacuum intramolecular energy (1-4 + 1-5+ pairs) is subtracted on insertion and added on deletion so $B_{\text{ref}} = 0$ is a 1 M ideal gas. `dupme-gcmc energy` prints the unshifted OpenMM `NonbondedForce` energy (`U_openmm_direct`, `U_openmm_recip`, `U_total`).
 
 ## Config Format
 
@@ -135,6 +137,12 @@ recip_mode = update             # update | full | pgp_full | static | sf
 refresh_every = 32
 pending_age_limit = 128
 pending_capacity = 16384
+use_subbox = 1                  # exact (2L)^3 ToeplitzSubBox when spherical pocket < full mesh
+coalesce_pending = 1            # exact per-molecule pending buffer coalescing
+patch_toeplitz = 1              # exact PatchToeplitz own_term & large cross_term
+dispersion_correction = 0       # 1 for OpenMM isotropic LJ tail correction (auto-set by --with-water)
+cavity_bias = 1                 # exact fixed-host cavity-biased insertion sampling (when host non-empty)
+titration_threads = 0           # 0 = auto threads for `titration` replica epochs; 1 = serial
 
 host_file = host.sites
 host_pdb = host.pdb
@@ -184,12 +192,12 @@ gas_reference = auto
 
 - **Dry SACP $B_{\text{ref}}$ ranges:** neutral fragments typically empty between `0` and `-40` (or `-50`). Charged `+1` amines in a dry anionic ATP/Glu/Asp site bind much tighter in vacuum and typically unbind around `-90` to `-140`.
 - **Deferral tuning:** on `64³–96³` protein meshes, setting `refresh_every = 32` and `pending_age_limit = 128` cuts FFT overhead substantially while giving bit-identical trajectories.
-- **Parallelism:** each run uses 1 CPU thread, so run WT, mutants, fragments, or replicates in separate processes across cores. Progress prints to `stderr`, and `sacp_traj.pdb` / `sacp_windows.csv` flush incrementally so you can check runs mid-flight.
+- **Parallelism:** `run` and `sacp` use 1 CPU thread per process (run WT, mutants, fragments, or replicates in separate processes across cores; `sacp` replicates share immutable host/mesh/cavity structures in memory). `titration` (including $B$-REX with `rex_every > 0`) shares immutable host, PME mesh, and cavity-grid memory across all replicas and executes independent replica epochs in parallel across `titration_threads` (default `0` = auto; bit-identical to `titration_threads = 1`). Progress prints to `stderr`, and `sacp_traj.pdb` / `sacp_windows.csv` flush incrementally so you can check runs mid-flight.
 
 ## CLI & Tests
 
 ```text
-dupme-gcmc selftest                     # 23 built-in C++ checks
+dupme-gcmc selftest                     # 49 built-in C++ checks
 dupme-gcmc energy    <config.cfg>       # OpenMM-matched energy terms (JSON)
 dupme-gcmc run       <config.cfg>       # Fixed-B GCMC/NVT run
 dupme-gcmc sacp      <config.cfg>       # SACP sweep

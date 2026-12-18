@@ -63,7 +63,7 @@ def main():
     assert proc.returncode == 0 and st is not None and st["pass"], f"selftest failed:\n{proc.stdout}\n{proc.stderr}"
     check("cpp_selftest_all_checks", 0.0, 0.0, st["pass"], f"{st['n_checks']} checks")
 
-    # ------------------------------------------------------------------ 2. OpenMM parity: TE1 water_2.5.pos
+    # ------------------------------------------------------------------ 2. OpenMM parity: TE1 water_2.5.pos (with and without dispersion correction)
     cfg_w = ROOT / "examples" / "water_gcmc_2.5nm.cfg"
     omm_w = ORACLE.evaluate_config_openmm(cfg_w)
     proc_w, eng_w = EX.run_engine("energy", cfg_w)
@@ -71,6 +71,30 @@ def main():
     dw = abs(eng_w["U_total"] - omm_w["U_total"])
     check("openmm_parity_tip3p_water_2.5nm", dw, 1e-9, dw < 1e-9,
           f"U={eng_w['U_total']:.4f} kJ/mol, rel={dw/abs(omm_w['U_total']):.2e}")
+
+    # Same water box with OpenMM isotropic LJ dispersion tail correction enabled!
+    cfg_wd = WORK / "water_2.5_disp.cfg"
+    cfg_wd.write_text(
+        cfg_w.read_text()
+        .replace("../fixtures/", str(FIX).replace("\\", "/") + "/")
+        + "\ndispersion_correction = 1\n"
+    )
+    omm_wd = ORACLE.evaluate_config_openmm(cfg_wd)
+    proc_wd, eng_wd = EX.run_engine("energy", cfg_wd)
+    assert proc_wd.returncode == 0
+    dwd = abs(eng_wd["U_total"] - omm_wd["U_total"])
+    check("openmm_parity_tip3p_water_2.5nm_dispersion", dwd, 1e-9, dwd < 1e-9 and eng_wd["U_disp"] < -1.0,
+          f"U_disp={eng_wd['U_disp']:.4f} kJ/mol, diff={dwd:.2e}")
+
+    # Config guard: one-sided insertion/deletion move_weights must be rejected!
+    cfg_badw = WORK / "bad_weights.cfg"
+    cfg_badw.write_text(
+        cfg_w.read_text()
+        .replace("../fixtures/", str(FIX).replace("\\", "/") + "/")
+        .replace("move_weights = 1 1 2 2", "move_weights = 1 0 2 2")
+    )
+    proc_bw, _ = EX.run_engine("energy", cfg_badw)
+    check("reject_one_sided_gcmc_weights", 0.0 if proc_bw.returncode != 0 else 1.0, 0.0, proc_bw.returncode != 0)
 
     # ------------------------------------------------------------------ 3. OpenMM parity: multi-species + charged ATP/Mg/2AP/HOH
     ms_dir = WORK / "multispecies_parity"
@@ -184,9 +208,9 @@ pivot = site0
     check("prep_charged_smiles_openmm_parity", ver_s["diff_total_kJ_mol"], 1e-8, ver_s["pass"],
           f"src={smi_meta['fragment_source']}")
 
-    # ------------------------------------------------------------------ 6. Hydrated 2AP+HOH DU-PME vs Full bit-identical
+    # ------------------------------------------------------------------ 6. Hydrated 2AP+HOH (with dispersion_correction=1) OpenMM parity + DU-PME vs Full bit-identical
     hyd_dir = WORK / "hydrated_dupme_vs_full"
-    run_py(
+    p_hyd_prep = run_py(
         "prep_system.py",
         "--pdb", str(FIX / "mek1_hinge_atp_mg.pdb"),
         "--fragment-template", str(FIX / "2ap.template"),
@@ -196,7 +220,12 @@ pivot = site0
         "--pad", "1.0",
         "--sphere-around", "ATP", "--sphere-radius", "0.9",
         "--b-start", "2.0",
+        "--verify-openmm",
     )
+    hyd_meta = json.loads(p_hyd_prep.stdout)
+    ver_h = hyd_meta["openmm_verification"]
+    check("prep_hydrated_dispersion_openmm_parity", ver_h["diff_total_kJ_mol"], 1e-8, ver_h["pass"],
+          f"dispersion_correction enabled automatically with --with-water")
     base_txt = (hyd_dir / "sacp.cfg").read_text() + "\n[global]\nsteps = 250\nequilibration_steps = 50\n"
     cfg_u = hyd_dir / "run_update.cfg"
     cfg_f = hyd_dir / "run_full.cfg"

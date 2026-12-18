@@ -1,6 +1,6 @@
 # dupme_gcmc: Production Multi-Species DU-PME GCMC & SACP Engine
 cmake_minimum_required(VERSION 3.16)
-project(dupme_gcmc VERSION 1.0.0 LANGUAGES CXX)
+project(dupme_gcmc VERSION 1.1.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -22,8 +22,11 @@ add_executable(dupme_gcmc
 
 target_include_directories(dupme_gcmc PRIVATE src)
 target_include_directories(dupme_gcmc SYSTEM PRIVATE third_party/pocketfft)
-# Single-threaded FFTs; cache FFT plans between calls.
+# Single-threaded FFTs; cache FFT plans between calls (thread-safe across replica threads).
 target_compile_definitions(dupme_gcmc PRIVATE POCKETFFT_NO_MULTITHREADING POCKETFFT_CACHE_SIZE=16)
+
+find_package(Threads REQUIRED)
+target_link_libraries(dupme_gcmc PRIVATE Threads::Threads)
 
 if(MSVC)
   # Strict IEEE-754 semantics: /fp:precise, never /fp:fast.
