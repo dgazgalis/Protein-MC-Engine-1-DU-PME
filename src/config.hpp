@@ -73,10 +73,6 @@ struct Config {
     int refresh_every = 8;
     int pending_age_limit = 32;
     size_t pending_capacity = 8192;
-    bool use_subbox = true;               // auto-enable exact (2L)^3 ToeplitzSubBox for spherical pockets
-    bool coalesce_pending = true;         // exact per-molecule pending state coalescing
-    bool patch_toeplitz = true;           // exact Patch-Toeplitz own_term / large cross_term
-    int patch_toeplitz_min_sites = 16;    // switch own_term to PatchToeplitz at >= this many staged charges
     bool static_restore_self = false;
     bool pgp_full_restore_self = false;
     bool pgp_full_literal = true;

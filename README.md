@@ -12,7 +12,7 @@ It builds on [MC-Engine-1-DU-PME](https://github.com/dgazgalis/MC-Engine-1-DU-PM
 - **Multiple mobile species:** Define one or more `[species NAME]` blocks (e.g. fragment + water). Single-species configs from `MC-Engine-1-DU-PME` still work as-is.
 - **Charged hosts and fragments:** Allows non-neutral hosts (protein + ATP⁴⁻ + Mg²⁺) and charged probes (e.g. protonated amines). Includes OpenMM's neutralizing background term, $U_{\text{bg}} = -\frac{k_e \pi}{2 \alpha^2 V} Q_{\text{tot}}^2$.
 - **Polyatomic fragments:** Supports OpenMM 1-2/1-3 exclusions, 1-4 scaled Coulomb/LJ exceptions, and 1-5+ nonbonded pairs (`intra_mode = exceptions`). Rotations pivot around the geometric center (`pivot = com`), and `gas_reference = auto` subtracts the vacuum intramolecular energy so $B_{\text{ref}} = 0$ is a 1 M ideal gas.
-- **Exact TE2 reciprocal & host-pocket speedups:** Automatically uses exact $(2L)^3$ `ToeplitzSubBox` refreshes for localized spherical pockets, multi-species `PendingBuffer` coalescing, `PatchToeplitz` contractions for large molecules/batches, a contiguous CSR static host neighbor grid, early steric-clash short-circuiting before reciprocal pricing, and exact fixed-host cavity-biased insertion sampling (`cavity_bias = 1`).
+- **Host-pocket real-space & sampling speedups:** Uses a contiguous CSR static host neighbor grid, early steric-clash short-circuiting before reciprocal-space pricing, and exact fixed-host cavity-biased insertion sampling (`cavity_bias = 1`), while keeping the reciprocal-space engine strictly on TE1's DU-PME algorithm.
 - **SACP and parallel $B$-titration:** `sacp` runs an optional load phase followed by down/up sweeps with block errors, PDB frames, and OpenDX occupancy grids. `titration` runs fixed $B$ ladders with optional $B$-replica exchange, a one-site Langmuir fit, shared read-only host/mesh/cavity structures across replicas, and multi-threaded replica epochs (`titration_threads`, bit-identical to serial execution).
 - **Optional OpenMM dispersion tail correction:** Exact analytical isotropic LJ dispersion tail correction (`dispersion_correction = 1`) matching OpenMM's `useDispersionCorrection = True` to `< 1e-9 kJ/mol`, automatically enabled by `dupme-prep --with-water`.
 - **Python prep and analysis:** `dupme-prep` builds inputs from PDB/SMILES/OpenMM XML, `dupme-oracle` checks energies against OpenMM Reference, and `dupme-analyze` clusters poses into ranked binding sites with a PyMOL script.
@@ -137,9 +137,6 @@ recip_mode = update             # update | full | pgp_full | static | sf
 refresh_every = 32
 pending_age_limit = 128
 pending_capacity = 16384
-use_subbox = 1                  # exact (2L)^3 ToeplitzSubBox when spherical pocket < full mesh
-coalesce_pending = 1            # exact per-molecule pending buffer coalescing
-patch_toeplitz = 1              # exact PatchToeplitz own_term & large cross_term
 dispersion_correction = 0       # 1 for OpenMM isotropic LJ tail correction (auto-set by --with-water)
 cavity_bias = 1                 # exact fixed-host cavity-biased insertion sampling (when host non-empty)
 titration_threads = 0           # 0 = auto threads for `titration` replica epochs; 1 = serial
@@ -197,7 +194,7 @@ gas_reference = auto
 ## CLI & Tests
 
 ```text
-dupme-gcmc selftest                     # 49 built-in C++ checks
+dupme-gcmc selftest                     # 38 built-in C++ checks
 dupme-gcmc energy    <config.cfg>       # OpenMM-matched energy terms (JSON)
 dupme-gcmc run       <config.cfg>       # Fixed-B GCMC/NVT run
 dupme-gcmc sacp      <config.cfg>       # SACP sweep

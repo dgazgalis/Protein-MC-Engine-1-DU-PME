@@ -193,10 +193,6 @@ Config read_config(const std::string& path) {
         else if (key == "refresh_every") c.refresh_every = one<int>(key, val);
         else if (key == "pending_age_limit") c.pending_age_limit = one<int>(key, val);
         else if (key == "pending_capacity") c.pending_capacity = static_cast<size_t>(one<long long>(key, val));
-        else if (key == "use_subbox") c.use_subbox = one<int>(key, val) != 0;
-        else if (key == "coalesce_pending") c.coalesce_pending = one<int>(key, val) != 0;
-        else if (key == "patch_toeplitz") c.patch_toeplitz = one<int>(key, val) != 0;
-        else if (key == "patch_toeplitz_min_sites") c.patch_toeplitz_min_sites = one<int>(key, val);
         else if (key == "dispersion_correction") c.dispersion_correction = one<int>(key, val) != 0;
         else if (key == "cavity_bias") c.cavity_bias = one<int>(key, val) != 0;
         else if (key == "cavity_grid_spacing") c.cavity_grid_spacing = one<double>(key, val);
@@ -280,7 +276,6 @@ Config read_config(const std::string& path) {
     require(c.refresh_every >= 1, "config: refresh_every must be >= 1");
     require(c.pending_age_limit >= 0, "config: pending_age_limit must be >= 0");
     require(c.pending_capacity >= 128, "config: pending_capacity must be >= 128");
-    require(c.patch_toeplitz_min_sites >= 1, "config: patch_toeplitz_min_sites must be >= 1");
     require(c.cavity_grid_spacing > 0.0, "config: cavity_grid_spacing must be > 0");
     require(c.cavity_core_radius >= 0.0, "config: cavity_core_radius must be >= 0");
     require(c.cavity_min_weight > 0.0 && c.cavity_min_weight <= 1.0,

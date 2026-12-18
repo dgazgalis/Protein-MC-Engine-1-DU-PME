@@ -39,8 +39,6 @@ struct MolTemplate {
 
     int n() const { return static_cast<int>(sites.size()); }
     void finalize();
-    /// Maximum distance of any site from the species anchor (Site0 or COM).
-    double max_site_radius(PivotMode pivot) const;
     /// Bare vacuum intramolecular nonbonded energy (1-4 + 1-5+ pairs) in kJ/mol.
     /// Zero identically when exclude_all_intra == true.
     double auto_gas_energy() const;

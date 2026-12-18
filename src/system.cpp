@@ -94,17 +94,6 @@ void MolTemplate::finalize() {
     }
 }
 
-double MolTemplate::max_site_radius(PivotMode pivot) const {
-    if (sites.empty()) return 0.0;
-    const Vec3 anchor = (pivot == PivotMode::COM) ? local_com : sites[0].local;
-    double r2max = 0.0;
-    for (const auto& s : sites) {
-        const Vec3 d = s.local - anchor;
-        r2max = std::max(r2max, dot(d, d));
-    }
-    return std::sqrt(r2max);
-}
-
 double MolTemplate::auto_gas_energy() const {
     if (exclude_all_intra) return 0.0;
     const int ns = n();

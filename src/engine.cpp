@@ -295,7 +295,7 @@ void Engine::finish_init(bool compute_energy) {
             sys.partition_stationary(sp, [this, sp](Vec3 p) { return in_region(sp, p); });
         }
     }
-    recip = make_recip(cfg, mesh, sys);
+    recip = make_recip(cfg, mesh);
     recip->initialize(sys);
     if (compute_energy) U = scratch_mode();
 }
@@ -862,9 +862,6 @@ int run_command(const Config& cfg) {
         .integer("seed", static_cast<long long>(cfg.seed))
         .integer("order", cfg.order)
         .arr("mesh", std::vector<double>{double(cfg.mesh[0]), double(cfg.mesh[1]), double(cfg.mesh[2])})
-        .boolean("subbox_active", e.recip->subbox_active)
-        .arr("subbox_L", std::vector<double>{double(e.recip->subbox_L[0]), double(e.recip->subbox_L[1]), double(e.recip->subbox_L[2])})
-        .arr("subbox_P", std::vector<double>{double(e.recip->subbox_P[0]), double(e.recip->subbox_P[1]), double(e.recip->subbox_P[2])})
         .integer("refresh_every", cfg.refresh_every)
         .integer("pending_age_limit", cfg.pending_age_limit)
         .boolean("dispersion_correction", cfg.dispersion_correction)
@@ -893,7 +890,6 @@ int run_command(const Config& cfg) {
         .num("scratch_final_U_pme", scratch_pme.total())
         .num("running_minus_scratch_U_pme", e.U.total() - scratch_pme.total())
         .integer("refreshes", e.recip->refreshes)
-        .integer("coalesced_eliminations", e.recip->coalesced_eliminations)
         .integer("clash_rejected", e.n_clash_rejected)
         .integer("pgp_grid_rebuilds", e.recip->rebuilds)
         .num("wall_time_pgp_rebuild_s", e.recip->t_rebuild)
@@ -1303,9 +1299,7 @@ int sacp_command(const Config& cfg) {
             .integer("replicate", sw.replicate)
             .integer("seed", static_cast<long long>(sw.seed))
             .integer("refreshes", e.recip->refreshes)
-            .integer("coalesced_eliminations", e.recip->coalesced_eliminations)
             .integer("clash_rejected", e.n_clash_rejected)
-            .boolean("subbox_active", e.recip->subbox_active)
             .integer("max_pending_charges", static_cast<long long>(e.recip->max_pending))
             .num("wall_time_s", seconds(Clock::now() - sw_t0))
             .num("wall_time_recip_pricing_s", e.t_rec)
