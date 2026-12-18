@@ -448,7 +448,7 @@ double RecipStatic::price(const System& sys, int sp, const Vec3* newpose, const 
 }
 
 // ------------------------------------------------------------------ structure factors
-RecipSF::RecipSF(Vec3 box, double alpha, double tol) : box_(box), alpha_(alpha) {
+RecipSF::RecipSF(Vec3 box, double alpha, double tol) : box_(box) {
     require(tol > 0 && tol < 1, "sf_tol must be in (0, 1)");
     const double hmax = alpha * std::sqrt(-std::log(tol)) / kPi;
     for (int a = 0; a < 3; ++a) M_[a] = static_cast<int>(std::floor(hmax * box[a]));

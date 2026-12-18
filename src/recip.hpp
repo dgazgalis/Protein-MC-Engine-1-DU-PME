@@ -248,7 +248,6 @@ private:
     void add_site(Vec3 r, double q, std::complex<double>* S) const;
 
     Vec3 box_;
-    double alpha_;
     int M_[3];
     std::vector<Row> rows_;
     std::vector<double> coef_;
